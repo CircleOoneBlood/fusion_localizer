@@ -1,0 +1,60 @@
+"""Synthetic check: known trajectory in a fake room, noisy inputs, wrong start pose."""
+import math
+
+import numpy as np
+
+from fusion_localizer.distance_map import DistanceMap, truncated_distance
+from fusion_localizer.localizer import Localizer, LocalizerConfig
+
+RES = 0.05
+
+
+def room():
+    """10 m x 6 m room with a pillar and a notch, as an occupancy grid (row 0 = bottom)."""
+    occ = np.zeros((int(6 / RES), int(10 / RES)), bool)
+    occ[:2, :] = occ[-2:, :] = occ[:, :2] = occ[:, -2:] = True
+    occ[50:70, 120:130] = True      # pillar
+    occ[:30, 60:64] = True          # notch from the bottom wall
+    return occ
+
+
+def cast(occ, pose, angles, max_range=10.0):
+    """Ideal LiDAR ranges by stepping along each beam."""
+    x, y, th = pose
+    steps = np.arange(0.0, max_range, RES / 2)
+    ranges = np.zeros(len(angles))
+    for i, a in enumerate(angles):
+        px, py = x + steps * math.cos(th + a), y + steps * math.sin(th + a)
+        c, r = (px / RES).astype(int), (py / RES).astype(int)
+        inside = (c >= 0) & (r >= 0) & (c < occ.shape[1]) & (r < occ.shape[0])
+        hit = np.flatnonzero(~inside | occ[np.clip(r, 0, occ.shape[0] - 1),
+                                           np.clip(c, 0, occ.shape[1] - 1)])
+        ranges[i] = steps[hit[0]] if len(hit) else 0.0
+    return ranges
+
+
+def test_converges_and_tracks():
+    occ = room()
+    dmap = DistanceMap(truncated_distance(occ, RES, 0.5), RES, np.zeros(2), 0.5)
+    config = LocalizerConfig(initial_gyro_bias=0.0, lever_arm=0.0)
+    loc = Localizer(dmap, config)
+    rng = np.random.default_rng(0)
+    angles = -2.356 + np.arange(811) * 0.0058172
+
+    true = np.array([2.0, 3.0, 0.0])
+    loc.initialize(0.0, 2.25, 2.85, 0.08)       # 0.29 m and 4.6 deg off
+    v, bias, dt = 1.0, 0.01, 0.02
+    errors = []
+    for k in range(1, 300):                      # 6 s, curve
+        t = k * dt
+        omega = 0.35 * math.sin(0.5 * t)
+        true = true + np.array([v * math.cos(true[2]) * dt, v * math.sin(true[2]) * dt, omega * dt])
+        loc.on_wheel(t, v * 1.03 + rng.normal(0, 0.02), 0.0)       # 3 % speed error
+        loc.on_gyro(t, (omega + bias + rng.normal(0, 0.002)) / config.gyro_scale)
+        if k % 4 == 0:                                              # ~12 Hz scans
+            ranges = cast(occ, true, angles) + rng.normal(0, 0.01, len(angles))
+            loc.on_scan(t, ranges, angles[0], angles[1] - angles[0], 0.0)
+        errors.append(np.hypot(*(loc.state[:2] - true[:2])))
+    assert np.mean(errors[-100:]) < 0.05, np.mean(errors[-100:])
+    assert abs(loc.state[3] - bias) < 0.01
+    assert not loc.lost

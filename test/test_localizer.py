@@ -2,8 +2,10 @@
 import math
 
 import numpy as np
+import pytest
 
 from fusion_localizer.distance_map import DistanceMap, truncated_distance
+from fusion_localizer.ekf import AY_BIAS, BIAS, SCALE, VY
 from fusion_localizer.localizer import Localizer, LocalizerConfig
 
 RES = 0.05
@@ -58,3 +60,43 @@ def test_converges_and_tracks():
     assert np.mean(errors[-100:]) < 0.05, np.mean(errors[-100:])
     assert abs(loc.state[3] - bias) < 0.01
     assert not loc.lost
+
+
+@pytest.mark.parametrize('estimate_vy', [False, True])
+def test_pose_set_by_hand_is_matched_to_the_scan(estimate_vy):
+    occ = room()
+    dmap = DistanceMap(truncated_distance(occ, RES, 0.5), RES, np.zeros(2), 0.5)
+    config = LocalizerConfig(lever_arm=0.0, estimate_lateral_velocity=estimate_vy)
+    loc = Localizer(dmap, config)
+    angles = -2.356 + np.arange(811) * 0.0058172
+    true = np.array([6.0, 3.5, 0.4])
+    ranges = cast(occ, true, angles) + np.random.default_rng(0).normal(0, 0.01, len(angles))
+
+    # a click 0.9 m and 23 deg off: far outside what the update alone pulls back
+    state, fit, found = loc.initialize_near(0.0, 6.7, 2.9, 0.0, ranges, angles[0], angles[1] - angles[0])
+    assert found and fit > 0.9, fit
+    assert np.hypot(*(state[:2] - true[:2])) < 0.1, state
+    assert abs(state[2] - true[2]) < 0.05, state
+    assert state.shape == (7 if estimate_vy else 5,)
+    np.testing.assert_allclose(np.diag(loc.cov)[:3], np.square([0.1, 0.1, 0.05]))
+
+    # Make sure a subsequent scan update works with the initialized state and covariance.
+    result = loc.on_scan(0.0, ranges, angles[0], angles[1] - angles[0], 0.0)
+    assert result.accepted
+    assert result.cov.shape == (state.size, state.size)
+
+    # With no valid returns, use the pose as given, preserving learned calibration.
+    loc.state[BIAS:SCALE + 1] = [0.02, 1.06]
+    if estimate_vy:
+        loc.state[VY], loc.state[AY_BIAS] = 0.5, 0.12
+        loc.cov[AY_BIAS, AY_BIAS] = 0.01
+    empty = np.full(len(angles), 30.0)
+    state, fit, found = loc.initialize_near(1.0, 2.0, 2.0, 1.0, empty, angles[0], angles[1] - angles[0])
+    assert not found and fit == 0.0
+    np.testing.assert_allclose(state[:VY], [2.0, 2.0, 1.0, 0.02, 1.06])
+    np.testing.assert_allclose(np.diag(loc.cov)[:3],
+                               np.square([config.initial_std_xy] * 2 + [config.initial_std_theta]))
+    if estimate_vy:
+        assert state[VY] == 0.0
+        assert state[AY_BIAS] == 0.12
+        assert loc.cov[AY_BIAS, AY_BIAS] == 0.01

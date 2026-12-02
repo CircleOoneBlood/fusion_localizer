@@ -22,7 +22,7 @@ from std_msgs.msg import Header
 from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
 
 from .distance_map import DistanceMap
-from .ekf import MotionNoise
+from .ekf import MotionNoise, wrap_angle
 from .localizer import Localizer, LocalizerConfig
 from .scan_update import ScanUpdateConfig, to_map
 
@@ -77,6 +77,7 @@ class LocalizerNode(Node):
         self.auto_init = self.declare_parameter('auto_init', True).value
         self.auto_init_min_fit = self.declare_parameter('auto_init_min_fit', 0.6).value
         self.last_auto_try = -1e9
+        self.latest_scan = None   # (time received, message): a pose set by hand is matched to it
         self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.on_initial_pose, 1)
         self.init_sub = (self.create_subscription(Odometry, init_from, self.on_init_pose, 1)
                          if init_from else None)
@@ -114,9 +115,26 @@ class LocalizerNode(Node):
                     f'set the display frame of the Foxglove 3D panel to "{self.frame_id}".')
                 return
             x, y, yaw = placed
+        source = 'initialpose' if frame == self.frame_id else f'initialpose (given in {frame})'
         # The car's clock, not the stamp: Foxglove stamps with the laptop's clock.
-        self._initialize(self._now(), x, y, yaw,
-                         'initialpose' if frame == self.frame_id else f'initialpose (given in {frame})')
+        now = self._now()
+        if self.latest_scan is None or now - self.latest_scan[0] > 1.0:
+            self._initialize(now, x, y, yaw, source + ', no scan to match it to')
+            return
+        scan = self.latest_scan[1]
+        state, fit, found = self.localizer.initialize_near(
+            now, x, y, yaw, scan.ranges, scan.angle_min, scan.angle_increment)
+        if found:
+            self.get_logger().info(
+                f'Initialized from {source}: x {state[0]:.2f} y {state[1]:.2f} '
+                f'yaw {math.degrees(state[2]):.1f} deg (fit {fit:.0%}; the best match around the '
+                f'given pose, {math.hypot(state[0] - x, state[1] - y):.2f} m and '
+                f'{math.degrees(abs(wrap_angle(state[2] - yaw))):.0f} deg from it)')
+        else:
+            self.get_logger().warn(
+                f'Initialized from {source} as given: x {x:.2f} y {y:.2f} yaw {math.degrees(yaw):.1f} deg. '
+                f'Nothing around it matches the scan (best fit {fit:.0%}): is the pose on the right '
+                f'part of the map?')
 
     def pose_in_map(self, frame, x, y, yaw):
         """A pose given in a frame on the car, as a map pose; None if that is not possible.
@@ -181,6 +199,7 @@ class LocalizerNode(Node):
             self.publish_pose()   # predicting from odometry: no fresh IMU
 
     def on_scan(self, msg):
+        self.latest_scan = (self._now(), msg)
         if not self.localizer.initialized and self.auto_init and self._now() - self.last_auto_try > 2.0:
             self.try_global_init(msg)
         result = self.localizer.on_scan(stamp_seconds(msg), msg.ranges, msg.angle_min,

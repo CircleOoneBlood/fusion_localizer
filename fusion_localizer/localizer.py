@@ -16,7 +16,8 @@ import numpy as np
 
 from .ekf import AY_BIAS, BIAS, SCALE, VY, MotionNoise, predict
 from .ekf import wrap_angle
-from .scan_update import ScanUpdateConfig, beam_selection, scan_update, search_global, search_nearby
+from .scan_update import (ScanUpdateConfig, beam_selection, scan_update, search_from_hint,
+                          search_global, search_nearby)
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,8 @@ class LocalizerConfig:
     recover_radius: float = 1.0           # search +- this far [m]
     recover_angle: float = 0.3            # ... and +- this heading [rad]
     recover_min_inlier_ratio: float = 0.5 # accept the best match only above this
+    init_search_radius: float = 1.5       # a pose set by hand is searched around +- this far [m]
+    init_search_angle: float = 0.6        # ... and +- this heading [rad]
     motion: MotionNoise = field(default_factory=MotionNoise)
     scan: ScanUpdateConfig = field(default_factory=ScanUpdateConfig)
 
@@ -109,17 +112,17 @@ class Localizer:
         return vy + self.yaw_rate() * self.config.lever_arm if in_laser_frame else vy
 
     # ------------------------------------------------------------------ inputs
-    def initialize(self, t, x, y, theta):
+    def initialize(self, t, x, y, theta, std_xy=None, std_theta=None):
         c = self.config
+        std_xy = c.initial_std_xy if std_xy is None else std_xy
+        std_theta = c.initial_std_theta if std_theta is None else std_theta
+        values = [x, y, theta, c.initial_gyro_bias, 1.0]
+        stds = [std_xy, std_xy, std_theta, c.initial_std_bias, c.initial_std_scale]
         if c.estimate_lateral_velocity:
-            state = np.array([x, y, theta, c.initial_gyro_bias, 1.0, 0.0, c.initial_ay_bias])
-            cov = np.diag([c.initial_std_xy ** 2, c.initial_std_xy ** 2, c.initial_std_theta ** 2,
-                           c.initial_std_bias ** 2, c.initial_std_scale ** 2,
-                           c.initial_std_vy ** 2, c.initial_std_ay_bias ** 2])
-        else:
-            state = np.array([x, y, theta, c.initial_gyro_bias, 1.0])
-            cov = np.diag([c.initial_std_xy ** 2, c.initial_std_xy ** 2, c.initial_std_theta ** 2,
-                           c.initial_std_bias ** 2, c.initial_std_scale ** 2])
+            values.extend([0.0, c.initial_ay_bias])
+            stds.extend([c.initial_std_vy, c.initial_std_ay_bias])
+        state = np.array(values)
+        cov = np.diag(np.square(stds))
         if self.initialized:   # keep what was learned about the sensors
             state[BIAS:SCALE + 1] = self.state[BIAS:SCALE + 1]
             cov[BIAS:SCALE + 1, BIAS:SCALE + 1] = self.cov[BIAS:SCALE + 1, BIAS:SCALE + 1]
@@ -128,6 +131,30 @@ class Localizer:
                 cov[AY_BIAS, AY_BIAS] = self.cov[AY_BIAS, AY_BIAS]
         self.history = [Step(t, self.speed, 0.0, True, 0.0, state, cov)]
         self.rejected_in_a_row = 0
+
+    def initialize_near(self, t, x, y, theta, ranges, angle_min, angle_increment):
+        """Start from the pose near a rough one (set by hand) that fits the scan best.
+
+        The car should be standing: the scan is used as it is. If nothing near the given
+        pose fits (below recover_min_inlier_ratio), the given pose itself is used, as
+        initialize() does. -> (state started from, its inlier ratio, whether it was found
+        by the search).
+        """
+        c = self.config
+        _, angles, r = beam_selection(ranges, angle_min, angle_increment, c.scan)
+        if len(r) < 10:
+            self.initialize(t, x, y, theta)
+            return self.state.copy(), 0.0, False
+        points = np.column_stack((r * np.cos(angles), r * np.sin(angles)))
+        hint = np.array([x, y, theta, 0.0, 1.0])
+        best, ratio = search_from_hint(hint, points, self.map, c.scan,
+                                       c.init_search_radius, c.init_search_angle)
+        found = ratio >= c.recover_min_inlier_ratio
+        if found:
+            self.initialize(t, best[0], best[1], best[2], std_xy=0.1, std_theta=0.05)
+        else:
+            self.initialize(t, x, y, theta)
+        return self.state.copy(), ratio, found
 
     def initialize_global(self, t, ranges, angle_min, angle_increment):
         """Find the pose on the whole map from one scan (car standing) and start from it.

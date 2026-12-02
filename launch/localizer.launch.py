@@ -7,32 +7,40 @@
 bringup starts this by default (localizer:=fusion). Give the start pose with
 "Publish pose estimate" (/initialpose) in Foxglove, or let it take the first particle
 filter pose when the particle filter runs too. Publishes /fusion/pose/odom.
-`map` is a map name in particle_filter's maps/ folder; default: the map in
-particle_filter's localize.yaml, so both localizers always use the same map.
+`map` is a map name in this package's maps/ folder (<name>.yaml + image); default:
+DEFAULT_MAP below. A map that is only in particle_filter's maps/ folder is found there.
+After adding a map file, build the package once (colcon installs the maps).
 """
 import os
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-import yaml
 
 
 def arg(context, name):
     return LaunchConfiguration(name).perform(context)
 
 
-def particle_filter_map():
-    config = os.path.join(get_package_share_directory('particle_filter'), 'config', 'localize.yaml')
-    with open(config) as stream:
-        return yaml.safe_load(stream)['map_server']['ros__parameters']['map']
+DEFAULT_MAP = 'houston1'
+
+
+def map_yaml_path(name):
+    own = os.path.join(get_package_share_directory('fusion_localizer'), 'maps', name + '.yaml')
+    if not os.path.exists(own):
+        try:
+            other = os.path.join(get_package_share_directory('particle_filter'), 'maps', name + '.yaml')
+        except PackageNotFoundError:
+            return own
+        if os.path.exists(other):
+            return other
+    return own
 
 
 def nodes(context):
-    name = arg(context, 'map') or particle_filter_map()
-    map_yaml = os.path.join(get_package_share_directory('particle_filter'), 'maps', name + '.yaml')
+    map_yaml = map_yaml_path(arg(context, 'map'))
     actions = [Node(
         package='fusion_localizer', executable='localizer', output='screen',
         parameters=[LaunchConfiguration('config_file'),
@@ -52,9 +60,9 @@ def nodes(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument('map', default_value='',
-                              description="Map name in particle_filter's maps/ folder "
-                                          "(default: the one in localize.yaml)"),
+        DeclareLaunchArgument('map', default_value=DEFAULT_MAP,
+                              description="Map name in this package's maps/ folder "
+                                          "(or particle_filter's, if it is only there)"),
         DeclareLaunchArgument('use_imu', default_value='true',
                               description='false: yaw rate from steering odometry'),
         DeclareLaunchArgument('map_server', default_value='true',

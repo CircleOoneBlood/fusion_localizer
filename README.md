@@ -7,10 +7,14 @@ controller can switch by changing its odom topic.
 
 ## Run on the car
 
-`bringup` starts it by default (with a map_server for `/map`), using the map named in
-particle_filter's `localize.yaml`. Give the start pose with "Publish pose estimate"
-(`/initialpose`) in Foxglove. It publishes `/fusion/pose/odom`; hybrid MPPI's
-`odom_topic` points there.
+`bringup` starts it by default (with a map_server for `/map`), using the map
+`DEFAULT_MAP` of `launch/localizer.launch.py` from this package's `maps/` folder
+(`map:=<name>` for another; a map only in particle_filter's `maps/` is found there; build
+once after adding a map file). With the car stationary, give a rough start pose with
+"Publish pose estimate" (`/initialpose`) in Foxglove. It searches a neighborhood of
+about 1.5 m and 34° around the hint using the latest scan, or uses the pose as given
+if there is no fresh scan or no good match. It publishes `/fusion/pose/odom`; hybrid
+MPPI's `odom_topic` points there.
 
 ```bash
 bringup                      # fusion localizer (default)
@@ -18,13 +22,14 @@ bringup localizer:=pf        # particle filter instead (/pf/pose/odom; MPC and l
 bringup localize:=false      # no localization (mapping with slam)
 ```
 
-Next to a running particle filter, for comparison:
+Next to a running particle filter, for comparison, use the same map name as the PF:
 
 ```bash
-ros2 launch fusion_localizer localizer.launch.py map_server:=false   # starts from the PF pose
+ros2 launch fusion_localizer localizer.launch.py map:=houston1 map_server:=false init_from_topic:=/pf/pose/odom
 ```
 
-Settings: `config/localizer.yaml`.
+Settings: `config/localizer.yaml`. The lateral-velocity estimator is off by default;
+see [the calibration and test procedure](VY_CALIB_AND_TEST_PROCEDURE.md) before enabling it.
 Visualization (Foxglove, frame `map`): `/fusion/pose`, `/fusion/path` (last 6 s),
 `/fusion/scan_points` (LiDAR points placed with the estimated pose: on the walls = good).
 Once a second it logs accepted scans, inlier share, uncertainty, gyro bias and

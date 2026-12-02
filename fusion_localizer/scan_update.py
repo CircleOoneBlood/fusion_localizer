@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .ekf import N_STATE, THETA, X, Y, wrap_angle
+from .ekf import THETA, X, Y, wrap_angle
 
 
 @dataclass(frozen=True)
@@ -78,15 +78,20 @@ def state_difference(a, b):
 
 
 def search_nearby(center, points, distance_map, config, radius=1.0, xy_step=0.1,
-                  angle_range=0.3, angle_step=0.05):
+                  angle_range=0.3, angle_step=0.05, prefer_center=False):
     """Pose near `center` that puts the most points on walls, and that share of points.
 
-    Brute force over a grid of positions and headings; used only to recover after the
-    filter has lost track, when the gradient-based update can no longer pull it back.
+    Brute force over a grid of positions and headings for initialization or recovery.
+
+    prefer_center: `center` is itself information (a pose set by hand). It counts as a
+    Gaussian prior with a std of half the search range, in units of points: a pose at
+    the edge of the range must put two more points on walls than one at the centre.
+    Along a plain corridor every position fits equally well; this picks the nearest.
     """
     offsets = np.arange(-radius, radius + 1e-9, xy_step)
     dx, dy = np.meshgrid(offsets, offsets)
-    best_score, best = -1, center
+    away = 2.0 * (dx.ravel() ** 2 + dy.ravel() ** 2) / radius ** 2 if prefer_center and radius else 0.0
+    best_score, best_count, best = -np.inf, 0, center
     for dth in np.arange(-angle_range, angle_range + 1e-9, angle_step):
         th = center[THETA] + dth
         c, s = np.cos(th), np.sin(th)
@@ -96,15 +101,32 @@ def search_nearby(center, points, distance_map, config, radius=1.0, xy_step=0.1,
         world = (rotated[None, :, :] + center[None, None, :2]
                  + np.stack((dx.ravel(), dy.ravel()), axis=1)[:, None, :])
         distance, _ = distance_map.lookup(world.reshape(-1, 2))
-        score = np.sum(distance.reshape(len(dx.ravel()), -1) < config.inlier_distance, axis=1)
+        count = np.sum(distance.reshape(len(dx.ravel()), -1) < config.inlier_distance, axis=1)
+        score = count - away - (2.0 * (dth / angle_range) ** 2 if prefer_center and angle_range else 0.0)
         i = int(np.argmax(score))
         if score[i] > best_score:
-            best_score = score[i]
+            best_score, best_count = score[i], count[i]
             best = center.copy()
             best[X] += dx.ravel()[i]
             best[Y] += dy.ravel()[i]
             best[THETA] = wrap_angle(th)
-    return best, best_score / max(len(points), 1)
+    return best, best_count / max(len(points), 1)
+
+
+def search_from_hint(hint, points, distance_map, config, radius, angle_range, coarse_points=80):
+    """Best-fitting pose around a rough pose set by hand, and its share of points on walls.
+
+    A click is off by a few decimetres and many degrees, more than the gradient-based
+    update can pull back: started from the click itself, the filter settled on a pose
+    that fitted worse than one 0.5 m away. So the whole neighbourhood is searched on a
+    coarse grid (0.1 m, 0.05 rad, a subset of the points), then around the best of it
+    on a fine one (2.5 cm, 0.01 rad, all points).
+    """
+    subset = points[::max(1, len(points) // coarse_points)]
+    coarse, _ = search_nearby(hint, subset, distance_map, config, radius=radius,
+                              angle_range=angle_range, prefer_center=True)
+    return search_nearby(coarse, points, distance_map, config, radius=min(0.1, radius),
+                         xy_step=0.025, angle_range=min(0.05, angle_range), angle_step=0.01)
 
 
 def search_global(points, distance_map, config, xy_step=0.2, angle_step=np.radians(5.0),

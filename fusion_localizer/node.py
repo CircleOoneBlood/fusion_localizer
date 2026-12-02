@@ -168,7 +168,8 @@ class LocalizerNode(Node):
                                f'yaw {math.degrees(theta):.1f} deg')
 
     def on_imu(self, msg):
-        self.localizer.on_gyro(stamp_seconds(msg), msg.angular_velocity.z)
+        self.localizer.on_gyro(stamp_seconds(msg), msg.angular_velocity.z,
+                               msg.linear_acceleration.y)
         if self.localizer.initialized:
             self.publish_pose()
 
@@ -233,6 +234,9 @@ class LocalizerNode(Node):
         cov[np.ix_([0, 1, 5], [0, 1, 5])] = loc.cov[:3, :3]
         msg.pose.covariance = cov.ravel().tolist()
         msg.twist.twist.linear.x = float(loc.forward_speed())
+        if loc.config.estimate_lateral_velocity:
+            msg.twist.twist.linear.y = float(
+                loc.lateral_speed(loc.config.publish_vy_in_laser_frame))
         msg.twist.twist.angular.z = float(loc.yaw_rate())
         self.pose_pub.publish(msg)
 
@@ -272,12 +276,14 @@ class LocalizerNode(Node):
             return
         last = loc.last_scan[1] if loc.last_scan else None
         std = np.sqrt(np.diag(loc.cov))
+        vy_info = (f', vy {loc.state[5]:+.2f} m/s ay bias {loc.state[6]:+.3f} m/s^2'
+                   if loc.config.estimate_lateral_velocity else '')
         self.get_logger().info(
             f'scans {self.accepted}/{self.scans} accepted, inliers '
             f'{(last.inlier_ratio * 100 if last else float("nan")):.0f}%, '
             f'std x/y {std[0] * 100:.1f}/{std[1] * 100:.1f} cm yaw {math.degrees(std[2]):.2f} deg, '
-            f'gyro bias {math.degrees(loc.state[3]):+.3f} deg/s, speed scale {loc.state[4]:.3f}, '
-            f'recoveries {loc.recoveries}')
+            f'gyro bias {math.degrees(loc.state[3]):+.3f} deg/s, speed scale {loc.state[4]:.3f}'
+            f'{vy_info}, recoveries {loc.recoveries}')
         self.scans = self.accepted = 0
 
     def _now(self):

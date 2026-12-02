@@ -50,7 +50,7 @@ def read_bag(path):
         msg = deserialize_message(data, get_message(types[topic]))
         t = stamp_of(msg)
         if topic == '/sensors/imu/raw':
-            events.append((t, 'gyro', msg.angular_velocity.z))
+            events.append((t, 'gyro', (msg.angular_velocity.z, msg.linear_acceleration.y)))
         elif topic == '/odom':
             events.append((t, 'wheel', (msg.twist.twist.linear.x, msg.twist.twist.angular.z)))
         elif topic == '/scan':
@@ -72,7 +72,10 @@ def run(events, scan_info, dmap, config):
         if kind == 'pf' and not loc.initialized:
             loc.initialize(t, *value)
         elif kind == 'gyro':
-            loc.on_gyro(t, value)
+            if isinstance(value, tuple):
+                loc.on_gyro(t, *value)
+            else:
+                loc.on_gyro(t, value)
         elif kind == 'wheel':
             loc.on_wheel(t, *value)
         elif kind == 'scan':
@@ -130,7 +133,8 @@ def report(events, scan_info, dmap, config, out, scans, timing):
     pf = np.array([(t, *v) for t, k, v in events if k == 'pf'])
     pf = pf[pf[:, 0] >= out[0, 0]]
     scan_events = [e for e in events if e[1] == 'scan']
-    gyro = np.array([(t, v * config.gyro_scale) for t, k, v in events if k == 'gyro'])
+    gyro = np.array([(t, (v[0] if isinstance(v, tuple) else v) * config.gyro_scale)
+                     for t, k, v in events if k == 'gyro'])
     if len(gyro):
         rate_t, rate, reference = gyro[:, 0], gyro[:, 1] - np.median(gyro[:50, 1]), 'gyro'
     else:
@@ -146,10 +150,12 @@ def report(events, scan_info, dmap, config, out, scans, timing):
     for name, *values in rows:
         print(f'{name:16s} {values[0]:10.2f} {values[1]:7.1f}% {values[2]:15.3f} {values[3]:10.3f}')
     accepted = scans[:, 1].mean() * 100 if len(scans) else 0
+    vy_summary = (f', final vy {out[-1, 6]:+.2f} m/s ay bias {out[-1, 7]:+.3f} m/s^2'
+                  if config.estimate_lateral_velocity else '')
     print(f'fusion: {len(scans)} scans, {accepted:.0f}% accepted, inlier ratio median '
           f'{np.median(scans[:, 2]) * 100:.0f}%, scan update {np.mean(timing) * 1e3:.2f} ms mean / '
           f'{np.percentile(timing, 95) * 1e3:.2f} ms p95, final gyro bias '
-          f'{math.degrees(out[-1, 4]):+.3f} deg/s, speed scale {out[-1, 5]:.3f}, '
+          f'{math.degrees(out[-1, 4]):+.3f} deg/s, speed scale {out[-1, 5]:.3f}{vy_summary}, '
           f'yaw input: {"gyro" if len(gyro) else "odometry (no IMU in the bag)"}')
     return rows
 
@@ -162,6 +168,10 @@ def main(argv=None):
     parser.add_argument('--offsets', type=float, nargs='*', default=[0.0],
                         help='LiDAR time offsets to try [s]')
     parser.add_argument('--no-imu', action='store_true', help='ignore the IMU in the bag')
+    parser.add_argument('--lateral-velocity', action='store_true',
+                        help='enable 7-state lateral velocity and ay_bias estimation')
+    parser.add_argument('--accel-scale', type=float, default=1.0,
+                        help='scale factor for IMU linear_acceleration.y (default: 1.0)')
     parser.add_argument('--save', help='write the fusion track to this .npz')
     args = parser.parse_args(argv)
 
@@ -170,7 +180,9 @@ def main(argv=None):
         events = [e for e in events if e[1] != 'gyro']
     dmap = DistanceMap.from_yaml(args.map)
     for offset in args.offsets:
-        config = LocalizerConfig(lidar_time_offset=offset)
+        config = LocalizerConfig(lidar_time_offset=offset,
+                                 estimate_lateral_velocity=args.lateral_velocity,
+                                 accel_scale=args.accel_scale)
         out, scans, timing = run(events, scan_info, dmap, config)
         print(f'\n== {args.bag}  LiDAR time offset {offset * 1e3:.0f} ms')
         report(events, scan_info, dmap, config, out, scans, timing)

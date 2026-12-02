@@ -14,7 +14,7 @@ import math
 
 import numpy as np
 
-from .ekf import BIAS, SCALE, MotionNoise, predict
+from .ekf import AY_BIAS, BIAS, SCALE, VY, MotionNoise, predict
 from .ekf import wrap_angle
 from .scan_update import ScanUpdateConfig, beam_selection, scan_update, search_global, search_nearby
 
@@ -32,6 +32,13 @@ class LocalizerConfig:
     initial_std_theta: float = 0.2        # [rad]
     initial_std_bias: float = 0.005       # [rad/s]
     initial_std_scale: float = 0.05       # [-]
+    estimate_lateral_velocity: bool = False  # augment state with rear-axle vy and ay_bias
+    use_imu_accel: bool = True            # integrate IMU linear_acceleration.y when available
+    accel_scale: float = 1.0              # raw accel_y units -> m/s^2; negative flips
+    initial_ay_bias: float = 0.0          # [m/s^2]
+    initial_std_vy: float = 0.2           # [m/s]
+    initial_std_ay_bias: float = 0.2      # [m/s^2]
+    publish_vy_in_laser_frame: bool = False  # False = rear axle slip, True = laser frame
     fallback_yaw_rate_std: float = 0.2    # steering-based yaw rate error [rad/s]
     lost_after: int = 15                  # rejected scans in a row before reporting lost
     recover_after: int = 3                # rejected scans in a row before searching around
@@ -52,6 +59,8 @@ class Step:
     dt: float
     state: np.ndarray
     cov: np.ndarray
+    ay: float = 0.0
+    has_ay: bool = False
 
 
 class Localizer:
@@ -95,15 +104,28 @@ class Localizer:
     def forward_speed(self):
         return self.state[SCALE] * self.speed
 
+    def lateral_speed(self, in_laser_frame=False):
+        vy = float(self.state[VY]) if self.config.estimate_lateral_velocity else 0.0
+        return vy + self.yaw_rate() * self.config.lever_arm if in_laser_frame else vy
+
     # ------------------------------------------------------------------ inputs
     def initialize(self, t, x, y, theta):
         c = self.config
-        state = np.array([x, y, theta, c.initial_gyro_bias, 1.0])
-        cov = np.diag([c.initial_std_xy ** 2, c.initial_std_xy ** 2, c.initial_std_theta ** 2,
-                       c.initial_std_bias ** 2, c.initial_std_scale ** 2])
+        if c.estimate_lateral_velocity:
+            state = np.array([x, y, theta, c.initial_gyro_bias, 1.0, 0.0, c.initial_ay_bias])
+            cov = np.diag([c.initial_std_xy ** 2, c.initial_std_xy ** 2, c.initial_std_theta ** 2,
+                           c.initial_std_bias ** 2, c.initial_std_scale ** 2,
+                           c.initial_std_vy ** 2, c.initial_std_ay_bias ** 2])
+        else:
+            state = np.array([x, y, theta, c.initial_gyro_bias, 1.0])
+            cov = np.diag([c.initial_std_xy ** 2, c.initial_std_xy ** 2, c.initial_std_theta ** 2,
+                           c.initial_std_bias ** 2, c.initial_std_scale ** 2])
         if self.initialized:   # keep what was learned about the sensors
-            state[BIAS:] = self.state[BIAS:]
-            cov[BIAS:, BIAS:] = self.cov[BIAS:, BIAS:]
+            state[BIAS:SCALE + 1] = self.state[BIAS:SCALE + 1]
+            cov[BIAS:SCALE + 1, BIAS:SCALE + 1] = self.cov[BIAS:SCALE + 1, BIAS:SCALE + 1]
+            if c.estimate_lateral_velocity and len(self.state) > AY_BIAS:
+                state[AY_BIAS] = self.state[AY_BIAS]
+                cov[AY_BIAS, AY_BIAS] = self.cov[AY_BIAS, AY_BIAS]
         self.history = [Step(t, self.speed, 0.0, True, 0.0, state, cov)]
         self.rejected_in_a_row = 0
 
@@ -121,10 +143,12 @@ class Localizer:
                     default=0.0)
         return best, ratio, other
 
-    def on_gyro(self, t, raw_rate):
+    def on_gyro(self, t, raw_rate, raw_ay=None):
         self.last_gyro_time = t
         if self.initialized:
-            self._advance(t, raw_rate * self.config.gyro_scale, from_gyro=True)
+            ay = (raw_ay * self.config.accel_scale
+                  if self.config.use_imu_accel and raw_ay is not None else None)
+            self._advance(t, raw_rate * self.config.gyro_scale, from_gyro=True, ay=ay)
 
     def on_wheel(self, t, v, omega_odom):
         self.speed, self.odom_yaw_rate = v, omega_odom
@@ -173,27 +197,31 @@ class Localizer:
         self.recoveries += result.accepted
         return result if result.accepted else None
 
-    def _advance(self, t, omega, from_gyro):
+    def _advance(self, t, omega, from_gyro, ay=None):
         last = self.history[-1]
         dt = t - last.t
         if dt <= 0.0:
             return
         dt = min(dt, self.config.max_step)
-        state, cov = self._predict(last.state, last.cov, self.speed, omega, dt, from_gyro)
-        self.history.append(Step(t, self.speed, omega, from_gyro, dt, state, cov))
+        state, cov = self._predict(last.state, last.cov, self.speed, omega, dt, from_gyro, ay)
+        has_ay = ay is not None
+        self.history.append(
+            Step(t, self.speed, omega, from_gyro, dt, state, cov,
+                 float(ay) if has_ay else 0.0, has_ay))
         while self.history[0].t < t - self.config.history and len(self.history) > 1:
             self.history.pop(0)
 
-    def _predict(self, state, cov, v, omega, dt, from_gyro):
+    def _predict(self, state, cov, v, omega, dt, from_gyro, ay=None):
         noise = self.config.motion
         if not from_gyro:
             noise = MotionNoise(**{**noise.__dict__, 'yaw_rate': self.config.fallback_yaw_rate_std})
-        return predict(state, cov, v, omega, dt, self.config.lever_arm, noise, from_gyro)
+        return predict(state, cov, v, omega, dt, self.config.lever_arm, noise, from_gyro, ay)
 
     def _repredict_after(self, k):
         for previous, step in zip(self.history[k:], self.history[k + 1:]):
+            ay = step.ay if step.has_ay else None
             step.state, step.cov = self._predict(previous.state, previous.cov, step.v,
-                                                 step.omega, step.dt, step.from_gyro)
+                                                 step.omega, step.dt, step.from_gyro, ay)
 
     def _step_nearest(self, t):
         times = np.array([s.t for s in self.history])

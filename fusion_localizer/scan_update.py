@@ -64,7 +64,7 @@ def residuals(state, points, distance_map):
     c, s = np.cos(state[THETA]), np.sin(state[THETA])
     d_dtheta = np.column_stack((-s * points[:, 0] - c * points[:, 1],
                                 c * points[:, 0] - s * points[:, 1]))
-    J = np.zeros((len(points), N_STATE))
+    J = np.zeros((len(points), len(state)))
     J[:, X] = gradient[:, 0]
     J[:, Y] = gradient[:, 1]
     J[:, THETA] = np.sum(gradient * d_dtheta, axis=1)
@@ -156,27 +156,42 @@ def search_global(points, distance_map, config, xy_step=0.2, angle_step=np.radia
     return out
 
 
+def _solve_spd(lower, rhs):
+    """Solve (lower @ lower.T) x = rhs for lower-triangular Cholesky factor."""
+    return np.linalg.solve(lower.T, np.linalg.solve(lower, rhs))
+
+
+def _whitened_system(state, points, distance_map, config, variance, L0, eye):
+    """Evaluate residuals and build whitened Cholesky factor Lm, JL, weights w."""
+    r, J = residuals(state, points, distance_map)
+    w = 1.0 / (1.0 + (r / config.robust_scale) ** 2) / variance
+    JL = J @ L0
+    M = eye + JL.T @ (w[:, None] * JL)
+    Lm = np.linalg.cholesky(0.5 * (M + M.T))
+    return r, w, JL, Lm
+
+
 def scan_update(prior, prior_cov, points, distance_map, config):
     """Iterated EKF update with LiDAR points (N, 2) given in the laser frame."""
     if len(points) == 0:
         return ScanUpdateResult(prior, prior_cov, False, 0, 0.0, float('nan'), 0)
     variance = config.sigma ** 2 * max(1.0, len(points) / config.effective_beams)
-    prior_info = np.linalg.inv(prior_cov)
+    L0 = np.linalg.cholesky(0.5 * (prior_cov + prior_cov.T))
+    eye = np.eye(len(prior))
     state = prior.copy()
+    z = np.zeros(len(prior))
     for iteration in range(1, config.max_iterations + 1):
-        r, J = residuals(state, points, distance_map)
-        w = 1.0 / (1.0 + (r / config.robust_scale) ** 2) / variance
-        info = prior_info + J.T @ (w[:, None] * J)
-        gradient = prior_info @ state_difference(state, prior) + J.T @ (w * r)
-        step = -np.linalg.solve(info, gradient)
+        r, w, JL, Lm = _whitened_system(state, points, distance_map, config, variance, L0, eye)
+        dz = -_solve_spd(Lm, z + JL.T @ (w * r))
+        step = L0 @ dz
         state = state + step
         state[THETA] = wrap_angle(state[THETA])
+        z = np.linalg.solve(L0, state_difference(state, prior))
         if np.max(np.abs(step[:3])) < config.converged_step:
             break
 
-    r, J = residuals(state, points, distance_map)
-    w = 1.0 / (1.0 + (r / config.robust_scale) ** 2) / variance
-    cov = np.linalg.inv(prior_info + J.T @ (w[:, None] * J))
+    r, _, _, Lm = _whitened_system(state, points, distance_map, config, variance, L0, eye)
+    cov = L0 @ _solve_spd(Lm, L0.T)
     inlier_ratio = float(np.mean(r < config.inlier_distance))
     accepted = inlier_ratio >= config.min_inlier_ratio
     return ScanUpdateResult(

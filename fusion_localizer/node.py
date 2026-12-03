@@ -70,6 +70,9 @@ class LocalizerNode(Node):
         self.create_subscription(
             Odometry, self.declare_parameter('odom_topic', '/odom').value, self.on_odom, 50)
         if use_imu:
+            self.imu_accel_axis = self.declare_parameter('imu_accel_axis', 'y').value
+            if self.imu_accel_axis not in ('x', 'y', 'z'):
+                raise ValueError('imu_accel_axis must be x, y, or z')
             self.create_subscription(
                 Imu, self.declare_parameter('imu_topic', '/sensors/imu/raw').value,
                 self.on_imu, 50)
@@ -187,7 +190,7 @@ class LocalizerNode(Node):
 
     def on_imu(self, msg):
         self.localizer.on_gyro(stamp_seconds(msg), msg.angular_velocity.z,
-                               msg.linear_acceleration.y)
+                               getattr(msg.linear_acceleration, self.imu_accel_axis))
         if self.localizer.initialized:
             self.publish_pose()
 

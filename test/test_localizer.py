@@ -63,6 +63,25 @@ def test_converges_and_tracks():
 
 
 @pytest.mark.parametrize('estimate_vy', [False, True])
+def test_global_startup_search_is_independent_of_ekf_state_size(estimate_vy):
+    occ = room()
+    dmap = DistanceMap(truncated_distance(occ, RES, 0.5), RES, np.zeros(2), 0.5)
+    dmap.free = ~occ
+    loc = Localizer(dmap, LocalizerConfig(estimate_lateral_velocity=estimate_vy))
+    angle_min, angle_step = -2.356, 0.0058172
+    true = np.array([6.0, 3.5, 0.4])
+    ranges = cast(occ, true, angle_min + np.arange(811) * angle_step)
+
+    pose, fit, _ = loc.initialize_global(0.0, ranges, angle_min, angle_step)
+    assert pose.shape == (3,)
+    assert fit > 0.9
+    # A symmetric room can admit several fits; this checks the startup path.
+    loc.initialize(0.0, *pose)
+    assert loc.state.shape == (7 if estimate_vy else 5,)
+    assert loc.on_scan(0.0, ranges, angle_min, angle_step, 0.0).accepted
+
+
+@pytest.mark.parametrize('estimate_vy', [False, True])
 def test_pose_set_by_hand_is_matched_to_the_scan(estimate_vy):
     occ = room()
     dmap = DistanceMap(truncated_distance(occ, RES, 0.5), RES, np.zeros(2), 0.5)

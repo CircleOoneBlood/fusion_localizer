@@ -145,6 +145,8 @@ def search_global(points, distance_map, config, xy_step=0.2, angle_step=np.radia
     k = max(int(round(xy_step / res)), 1)
     ok = distance_map.free & (dist >= clearance)
     r_i, c_i = np.nonzero(ok[::k, ::k])
+    if not len(r_i):
+        return []
     xy = np.column_stack((c_i * k + 0.5, r_i * k + 0.5)) * res + (ox, oy)
     pts = points[::max(1, len(points) // max_points)]
     rows, cols = dist.shape
@@ -169,8 +171,7 @@ def search_global(points, distance_map, config, xy_step=0.2, angle_step=np.radia
             break
     out = []
     for _, x, y, th in picked:
-        center = np.zeros(N_STATE)
-        center[X], center[Y], center[THETA] = x, y, th
+        center = np.array([x, y, th])
         best, ratio = search_nearby(center, points, distance_map, config, radius=0.3, xy_step=0.05,
                                     angle_range=0.12, angle_step=0.02)
         out.append((best, ratio))

@@ -24,7 +24,7 @@ def arg(context, name):
     return LaunchConfiguration(name).perform(context)
 
 
-DEFAULT_MAP = 'houston1'
+DEFAULT_MAP = 'agh_hallway'
 
 
 def map_yaml_path(name):

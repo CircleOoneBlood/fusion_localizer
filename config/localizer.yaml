@@ -11,6 +11,10 @@ fusion_localizer:
     odom_topic: /odom
     imu_topic: /sensors/imu/raw
     use_imu: true
+    estimate_lateral_velocity: true
+    imu_accel_axis: 'x'          # Raw IMU X points left on this car (2026-12-02 bag).
+    accel_scale: 9.80665         # Raw acceleration is in g; positive X is left.
+    initial_ay_bias: 0.608       # [m/s^2], median scaled X in the first 10 s at rest.
     publish_tf: true             # map -> odom, so the whole TF tree shows in the map
     log_period: 30.0             # seconds between status lines (events print right away)
     # No particle filter: '' = start from a global search on the map (auto_init), or /initialpose.

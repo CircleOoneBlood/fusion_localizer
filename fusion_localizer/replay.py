@@ -32,7 +32,7 @@ def stamp_of(msg):
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 
 
-def read_bag(path):
+def read_bag(path, imu_accel_axis='y'):
     """All messages of TOPICS in recording order, as plain numbers."""
     import rosbag2_py
     from rclpy.serialization import deserialize_message
@@ -50,7 +50,8 @@ def read_bag(path):
         msg = deserialize_message(data, get_message(types[topic]))
         t = stamp_of(msg)
         if topic == '/sensors/imu/raw':
-            events.append((t, 'gyro', (msg.angular_velocity.z, msg.linear_acceleration.y)))
+            events.append((t, 'gyro', (msg.angular_velocity.z,
+                                       getattr(msg.linear_acceleration, imu_accel_axis))))
         elif topic == '/odom':
             events.append((t, 'wheel', (msg.twist.twist.linear.x, msg.twist.twist.angular.z)))
         elif topic == '/scan':
@@ -170,19 +171,24 @@ def main(argv=None):
     parser.add_argument('--no-imu', action='store_true', help='ignore the IMU in the bag')
     parser.add_argument('--lateral-velocity', action='store_true',
                         help='enable 7-state lateral velocity and ay_bias estimation')
+    parser.add_argument('--imu-accel-axis', choices=('x', 'y', 'z'), default='y',
+                        help='raw IMU axis aligned with lateral acceleration (default: y)')
     parser.add_argument('--accel-scale', type=float, default=1.0,
-                        help='scale factor for IMU linear_acceleration.y (default: 1.0)')
+                        help='signed IMU acceleration scale to m/s^2 (default: 1.0)')
+    parser.add_argument('--initial-ay-bias', type=float, default=0.0,
+                        help='initial lateral acceleration bias in m/s^2 (default: 0.0)')
     parser.add_argument('--save', help='write the fusion track to this .npz')
     args = parser.parse_args(argv)
 
-    events, scan_info = read_bag(args.bag)
+    events, scan_info = read_bag(args.bag, args.imu_accel_axis)
     if args.no_imu:
         events = [e for e in events if e[1] != 'gyro']
     dmap = DistanceMap.from_yaml(args.map)
     for offset in args.offsets:
         config = LocalizerConfig(lidar_time_offset=offset,
                                  estimate_lateral_velocity=args.lateral_velocity,
-                                 accel_scale=args.accel_scale)
+                                 accel_scale=args.accel_scale,
+                                 initial_ay_bias=args.initial_ay_bias)
         out, scans, timing = run(events, scan_info, dmap, config)
         print(f'\n== {args.bag}  LiDAR time offset {offset * 1e3:.0f} ms')
         report(events, scan_info, dmap, config, out, scans, timing)

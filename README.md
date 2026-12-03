@@ -28,8 +28,9 @@ Next to a running particle filter, for comparison, use the same map name as the 
 ros2 launch fusion_localizer localizer.launch.py map:=houston1 map_server:=false init_from_topic:=/pf/pose/odom
 ```
 
-Settings: `config/localizer.yaml`. The lateral-velocity estimator is off by default;
-see [the calibration and test procedure](VY_CALIB_AND_TEST_PROCEDURE.md) before enabling it.
+Settings: `config/localizer.yaml`. The shipped config enables lateral-velocity estimation
+with the calibration for this car. For other cars, see
+[the calibration and test procedure](VY_CALIB_AND_TEST_PROCEDURE.md) before enabling it.
 Visualization (Foxglove, frame `map`): `/fusion/pose`, `/fusion/path` (last 6 s),
 `/fusion/scan_points` (LiDAR points placed with the estimated pose: on the walls = good).
 Once a second it logs accepted scans, inlier share, uncertainty, gyro bias and

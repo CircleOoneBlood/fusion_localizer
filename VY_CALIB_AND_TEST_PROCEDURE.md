@@ -35,14 +35,14 @@ Like `gyro_scale`, `accel_scale` is hardware-specific (VESC IMU firmware units +
 
 2. **Check sign (`+y` must point LEFT in ROS FLU)**:
    - During a **left turn** ($\omega > 0, v_x > 0$) or a **leftward shove**, true lateral/centripetal acceleration in `base_link` (`+x` forward, `+y` left) is **positive**.
-   - Plot or inspect `linear_acceleration.y` during the left turns / leftward shove in your bag:
-     - Positive $\rightarrow$ keep `accel_scale > 0` (`1.0` or `9.80665`).
-     - Negative $\rightarrow$ negate `accel_scale` (`-1.0` or `-9.80665`).
+   - Compare the raw acceleration axes during left and right turns. Set `imu_accel_axis` to the raw axis that tracks lateral acceleration (default `y`). On the car in `20261202_184211_vy_calib`, raw `x` tracked signed lateral acceleration and raw `y` did not.
+     - Positive in left turns $\rightarrow$ keep `accel_scale > 0` (`1.0` or `9.80665`).
+     - Negative in left turns $\rightarrow$ negate `accel_scale` (`-1.0` or `-9.80665`).
 
 ---
 
 ## Step 3: Measure `initial_ay_bias` (Optional)
-Even if left at `0.0`, the EKF learns `ay_bias` online within a few seconds. To get a cleaner start, compute the median of `accel_scale * linear_acceleration.y` during the 10 s still phase and set `initial_ay_bias` in `config/localizer.yaml`.
+Even if left at `0.0`, the EKF learns `ay_bias` online within a few seconds. To get a cleaner start, compute the median of `accel_scale * linear_acceleration.<imu_accel_axis>` during the 10 s still phase and set `initial_ay_bias` in `config/localizer.yaml`.
 
 ---
 
@@ -55,7 +55,8 @@ ros2 run fusion_localizer fusion_replay <run>/bag --map <map.yaml>
 
 # 7-state with lateral velocity (save track to inspect column 6 = vy)
 ros2 run fusion_localizer fusion_replay <run>/bag --map <map.yaml> \
-  --lateral-velocity --accel-scale <value> --save /tmp/vy_test.npz
+  --lateral-velocity --imu-accel-axis <axis> --accel-scale <value> \
+  --initial-ay-bias <bias> --save /tmp/vy_test.npz
 ```
 
 Check the output:
@@ -73,7 +74,7 @@ Tune `motion.*` in `config/localizer.yaml` if needed:
 ---
 
 ## Step 5: Live Bench Tests Before High-Speed Driving
-1. Set `estimate_lateral_velocity: true`, `accel_scale: <value>`, and `initial_ay_bias: <value>` in `config/localizer.yaml`.
+1. Set `estimate_lateral_velocity: true`, `imu_accel_axis: <axis>`, `accel_scale: <value>`, and `initial_ay_bias: <value>` in `config/localizer.yaml`. Rebuild `fusion_localizer` if the installed config is a copy.
 2. Verify `publish_vy_in_laser_frame` matches your downstream controller (`false` = rear-axle `base_link` slip $v_y$; `true` = `laser` frame).
 3. Start `bringup`, initialize pose in Foxglove, and monitor `/fusion/pose/odom` (`twist.twist.linear.y`) and node health logs:
    - **Standing still (2–3 s)**: `vy` settles near `0`.

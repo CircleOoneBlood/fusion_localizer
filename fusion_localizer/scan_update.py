@@ -195,7 +195,7 @@ def _whitened_system(state, points, distance_map, config, variance, L0, eye):
 
 
 def scan_update(prior, prior_cov, points, distance_map, config):
-    """Iterated EKF update with LiDAR points (N, 2) given in the laser frame."""
+    """Iterated EKF update with LiDAR points (N, 2) given in the CoM reference frame."""
     if len(points) == 0:
         return ScanUpdateResult(prior, prior_cov, False, 0, 0.0, float('nan'), 0)
     variance = config.sigma ** 2 * max(1.0, len(points) / config.effective_beams)

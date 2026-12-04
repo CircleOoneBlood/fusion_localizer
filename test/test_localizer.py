@@ -38,7 +38,7 @@ def cast(occ, pose, angles, max_range=10.0):
 def test_converges_and_tracks():
     occ = room()
     dmap = DistanceMap(truncated_distance(occ, RES, 0.5), RES, np.zeros(2), 0.5)
-    config = LocalizerConfig(initial_gyro_bias=0.0, lever_arm=0.0)
+    config = LocalizerConfig(initial_gyro_bias=0.0, lidar_offset=0.0, com_offset=0.0)
     loc = Localizer(dmap, config)
     rng = np.random.default_rng(0)
     angles = -2.356 + np.arange(811) * 0.0058172
@@ -85,7 +85,7 @@ def test_global_startup_search_is_independent_of_ekf_state_size(estimate_vy):
 def test_pose_set_by_hand_is_matched_to_the_scan(estimate_vy):
     occ = room()
     dmap = DistanceMap(truncated_distance(occ, RES, 0.5), RES, np.zeros(2), 0.5)
-    config = LocalizerConfig(lever_arm=0.0, estimate_lateral_velocity=estimate_vy)
+    config = LocalizerConfig(lidar_offset=0.0, com_offset=0.0, estimate_lateral_velocity=estimate_vy)
     loc = Localizer(dmap, config)
     angles = -2.356 + np.arange(811) * 0.0058172
     true = np.array([6.0, 3.5, 0.4])
@@ -119,3 +119,68 @@ def test_pose_set_by_hand_is_matched_to_the_scan(estimate_vy):
         assert state[VY] == 0.0
         assert state[AY_BIAS] == 0.12
         assert loc.cov[AY_BIAS, AY_BIAS] == 0.01
+
+
+@pytest.mark.parametrize('estimate_vy', [False, True])
+def test_com_reference_frame_with_lidar_offset_and_lateral_velocity(estimate_vy):
+    occ = room()
+    dmap = DistanceMap(truncated_distance(occ, RES, 0.5), RES, np.zeros(2), 0.5)
+    dmap.free = ~occ
+    lidar_offset, com_offset = 0.10, 0.17
+    config = LocalizerConfig(
+        initial_gyro_bias=0.0,
+        lidar_offset=lidar_offset,
+        com_offset=com_offset,
+        estimate_lateral_velocity=estimate_vy,
+        accel_scale=1.0,
+    )
+    loc = Localizer(dmap, config)
+    angles = -2.356 + np.arange(811) * 0.0058172
+    rng = np.random.default_rng(1)
+
+    # Constant-radius non-sliding turn inside the 10x6 room (x in [2.3, 4.7], y in [1.5, 3.9]):
+    # CoM has lateral velocity vy_com = com_offset * omega, and measured centripetal
+    # acceleration at CoM is omega * vx (so true ay - omega*vx == 0).
+    vx, omega, dt = 1.2, 1.0, 0.02
+    vy_com = com_offset * omega
+    com_true = np.array([3.5, 1.5, 0.0])
+    # Start slightly off so scan updates actively pull CoM to com_true.
+    loc.initialize(0.0, com_true[0] + 0.15, com_true[1] - 0.10, com_true[2] + 0.05)
+    if estimate_vy:
+        loc.state[VY] = vy_com
+
+    errors = []
+    for k in range(1, 200):
+        t = k * dt
+        mid = com_true[2] + 0.5 * omega * dt
+        com_true = com_true + np.array([
+            (vx * math.cos(mid) - vy_com * math.sin(mid)) * dt,
+            (vx * math.sin(mid) + vy_com * math.cos(mid)) * dt,
+            omega * dt,
+        ])
+        loc.on_wheel(t, vx, omega)
+        loc.on_gyro(t, omega / config.gyro_scale, raw_ay=omega * vx)
+        if k % 4 == 0:
+            laser_pose = np.array([
+                com_true[0] + lidar_offset * math.cos(com_true[2]),
+                com_true[1] + lidar_offset * math.sin(com_true[2]),
+                com_true[2],
+            ])
+            ranges = cast(occ, laser_pose, angles) + rng.normal(0, 0.01, len(angles))
+            result = loc.on_scan(t, ranges, angles[0], angles[1] - angles[0], 0.0)
+            assert result.accepted
+        errors.append(np.hypot(*(loc.state[:2] - com_true[:2])))
+
+    assert np.mean(errors[-50:]) < 0.05
+    assert abs(loc.lateral_speed() - vy_com) < 0.05
+
+    # Verify global init returns CoM pose, not laser pose, when scan is cast from laser_pose.
+    laser_pose = np.array([
+        com_true[0] + lidar_offset * math.cos(com_true[2]),
+        com_true[1] + lidar_offset * math.sin(com_true[2]),
+        com_true[2],
+    ])
+    ranges = cast(occ, laser_pose, angles)
+    found_com, fit, _ = loc.initialize_global(10.0, ranges, angles[0], angles[1] - angles[0])
+    assert fit > 0.9
+    assert np.hypot(*(found_com[:2] - com_true[:2])) < 0.15

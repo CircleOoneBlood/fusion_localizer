@@ -1,8 +1,8 @@
-"""ROS 2 node around the Localizer: subscribe to the sensors, publish the pose.
+"""ROS 2 node around the Localizer: subscribe to the sensors, publish the CoM pose.
 
-Publishes nav_msgs/Odometry with the LiDAR pose in the map (like /pf/pose/odom), at
-every prediction step (about 50 Hz), so the controller can use it in place of the
-particle filter by changing its odom_topic.
+Publishes nav_msgs/Odometry with the vehicle CoM pose and body twist in the map, at
+every prediction step (about 50 Hz), so the controller can use it directly by setting
+odom_topic to /fusion/pose/odom.
 """
 from dataclasses import fields, replace
 import math
@@ -45,7 +45,8 @@ class LocalizerNode(Node):
                                   self.declare_parameter('max_wall_distance', 0.5).value),
             self._declare_config())
         self.frame_id = self.declare_parameter('frame_id', 'map').value
-        self.child_frame_id = self.declare_parameter('child_frame_id', 'laser').value
+        self.child_frame_id = self.declare_parameter('child_frame_id', 'com').value
+        self.laser_frame = self.declare_parameter('laser_frame', 'laser').value
         use_imu = self.declare_parameter('use_imu', True).value
         init_from = self.declare_parameter('init_from_topic', '/pf/pose/odom').value
 
@@ -149,19 +150,25 @@ class LocalizerNode(Node):
         """
         if not self.localizer.initialized:
             return None
-        u = v = psi = 0.0                       # `frame` seen from the laser frame
-        if frame != self.child_frame_id:
-            try:
-                tf = self.tf_buffer.lookup_transform(self.child_frame_id, frame, Time()).transform
-            except (AttributeError, TransformException):
-                return None
-            u, v, psi = tf.translation.x, tf.translation.y, yaw_of(tf.rotation)
+        if frame == self.child_frame_id:
+            u = v = psi = 0.0
+        else:
+            laser_to_frame = (0.0, 0.0, 0.0)
+            if frame != self.laser_frame:
+                try:
+                    tf = self.tf_buffer.lookup_transform(self.laser_frame, frame, Time()).transform
+                except (AttributeError, TransformException):
+                    return None
+                laser_to_frame = (tf.translation.x, tf.translation.y, yaw_of(tf.rotation))
+            u, v, psi = compose((self.localizer.config.lidar_offset, 0.0, 0.0), laser_to_frame)
         return compose(self.localizer.state[:3], compose((u, v, psi), (x, y, yaw)))
 
     def on_init_pose(self, msg):
         p = msg.pose.pose
-        self._initialize(stamp_seconds(msg), p.position.x, p.position.y,
-                         yaw_of(p.orientation), 'the particle filter')
+        x, y, yaw = p.position.x, p.position.y, yaw_of(p.orientation)
+        if msg.child_frame_id == self.laser_frame:
+            x, y, yaw = compose((x, y, yaw), (-self.localizer.config.lidar_offset, 0.0, 0.0))
+        self._initialize(stamp_seconds(msg), x, y, yaw, 'the particle filter')
         self.destroy_subscription(self.init_sub)   # only the first one
         self.init_sub = None
 
@@ -257,8 +264,7 @@ class LocalizerNode(Node):
         msg.pose.covariance = cov.ravel().tolist()
         msg.twist.twist.linear.x = float(loc.forward_speed())
         if loc.config.estimate_lateral_velocity:
-            msg.twist.twist.linear.y = float(
-                loc.lateral_speed(loc.config.publish_vy_in_laser_frame))
+            msg.twist.twist.linear.y = float(loc.lateral_speed())
         msg.twist.twist.angular.z = float(loc.yaw_rate())
         self.pose_pub.publish(msg)
 
@@ -273,12 +279,13 @@ class LocalizerNode(Node):
             return
         try:
             odom_laser = self.tf_buffer.lookup_transform(
-                self.odom_frame, self.child_frame_id, Time())
+                self.odom_frame, self.laser_frame, Time())
         except TransformException:
             return
         t, q = odom_laser.transform.translation, odom_laser.transform.rotation
         u, v, psi = t.x, t.y, yaw_of(q)
-        x, y, theta = self.localizer.state[:3]
+        x, y, theta = compose(
+            self.localizer.state[:3], (self.localizer.config.lidar_offset, 0.0, 0.0))
         phi = theta - psi                      # map -> odom rotation
         c, s = math.cos(phi), math.sin(phi)
         msg = TransformStamped()

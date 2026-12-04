@@ -71,7 +71,9 @@ def run(events, scan_info, dmap, config):
     out, scans, timing = [], [], []
     for t, kind, value in events:
         if kind == 'pf' and not loc.initialized:
-            loc.initialize(t, *value)
+            x, y, yaw = value
+            loc.initialize(t, x - config.lidar_offset * math.cos(yaw),
+                           y - config.lidar_offset * math.sin(yaw), yaw)
         elif kind == 'gyro':
             if isinstance(value, tuple):
                 loc.on_gyro(t, *value)
@@ -98,7 +100,7 @@ def pose_at(track, t):
                            + [np.interp(t, track[:, 0], heading)])
 
 
-def scan_fit(track, scan_events, scan_info, dmap, max_range=10.0):
+def scan_fit(track, scan_events, scan_info, dmap, max_range=10.0, lidar_offset=0.0):
     """Median wall distance [m] and share of points within 10 cm, over all scans."""
     angle_min, angle_increment, _ = scan_info
     times = np.array([e[0] for e in scan_events])
@@ -108,8 +110,10 @@ def scan_fit(track, scan_events, scan_info, dmap, max_range=10.0):
     for (_, _, ranges), (x, y, th) in zip([e for e, k in zip(scan_events, keep) if k], poses):
         r = ranges.astype(np.float64)
         valid = np.isfinite(r) & (r > 0.15) & (r < max_range)
+        lx = x + lidar_offset * math.cos(th)
+        ly = y + lidar_offset * math.sin(th)
         a = angle_min + np.flatnonzero(valid) * angle_increment + th
-        points = np.column_stack((x + r[valid] * np.cos(a), y + r[valid] * np.sin(a)))
+        points = np.column_stack((lx + r[valid] * np.cos(a), ly + r[valid] * np.sin(a)))
         distances.append(dmap.lookup(points)[0])
     d = np.concatenate(distances)
     return float(np.median(d)), float(np.mean(d < 0.10))
@@ -142,9 +146,11 @@ def report(events, scan_info, dmap, config, out, scans, timing):
         wheel = np.array([(t, v[1]) for t, k, v in events if k == 'wheel'])
         rate_t, rate, reference = wheel[:, 0], wheel[:, 1], 'odometry'
     rows = []
-    for name, track in (('particle filter', pf), ('fusion', out)):
-        median, inliers = scan_fit(track, scan_events, scan_info, dmap)
-        heading, sideways = jitter(track, rate_t, rate, config.lever_arm)
+    for name, track, lidar_offset, lever in (
+            ('particle filter', pf, 0.0, config.com_offset + config.lidar_offset),
+            ('fusion', out, config.lidar_offset, config.com_offset)):
+        median, inliers = scan_fit(track, scan_events, scan_info, dmap, lidar_offset=lidar_offset)
+        heading, sideways = jitter(track, rate_t, rate, lever)
         rows.append((name, median * 100, inliers * 100, heading, sideways))
     print(f'{"":16s} {"scan fit":>10s} {"within":>8s} {"heading jitter":>15s} {"sideways":>10s}')
     print(f'{"":16s} {"median cm":>10s} {"10 cm":>8s} {"vs " + reference + " deg":>15s} {"m/s":>10s}')

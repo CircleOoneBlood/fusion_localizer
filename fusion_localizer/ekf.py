@@ -2,17 +2,18 @@
 
 5-state [x, y, theta, gyro_bias, speed_scale]
 7-state [x, y, theta, gyro_bias, speed_scale, vy, ay_bias]
-        x, y, theta : pose of the LiDAR (laser frame) in the map  [m, m, rad]
-        gyro_bias   : added to the true yaw rate by the gyro       [rad/s]
-        speed_scale : true speed / wheel speed                      [-]
-        vy          : rear-axle lateral velocity (car frame, +left) [m/s]
-        ay_bias     : added to true lateral accel by the IMU        [m/s^2]
-Inputs  v     : wheel speed of the rear axle (base_link)            [m/s]
-        omega : measured yaw rate (gyro, or steering-based odometry)
-        ay    : optional measured lateral acceleration (IMU)        [m/s^2]
+        x, y, theta : pose of the vehicle CoM in the map            [m, m, rad]
+        gyro_bias   : added to the true yaw rate by the gyro         [rad/s]
+        speed_scale : true speed / wheel speed                        [-]
+        vy          : CoM lateral velocity (car frame, +left)         [m/s]
+        ay_bias     : added to true lateral accel by the IMU          [m/s^2]
+Inputs  v     : wheel speed (longitudinal car speed)                  [m/s]
+        omega : measured yaw rate (gyro, or steering-based odometry)  [rad/s]
+        ay    : optional measured lateral acceleration at CoM (IMU)   [m/s^2]
 
-The LiDAR sits `lever_arm` metres ahead of the rear axle, so when the car turns it also
-moves sideways: v_lidar = (s*v, vy + omega*lever_arm) in the car frame.
+In 7-state mode, `vy` is the CoM lateral velocity directly, so CoM motion needs no
+lever-arm correction. In 5-state mode (no `vy`), zero rear-axle slip gives the CoM a
+kinematic lateral velocity of `omega * com_offset`.
 """
 from dataclasses import dataclass
 
@@ -43,9 +44,9 @@ class MotionNoise:
     lateral_fallback_decay: float = 0.25   # vy decay time constant without IMU accel [s]
 
 
-def predict(state, cov, v, omega_measured, dt, lever_arm, noise, from_gyro=True,
+def predict(state, cov, v, omega_measured, dt, com_offset, noise, from_gyro=True,
             ay_measured=None):
-    """Propagate state and covariance by one input sample of length dt.
+    """Propagate CoM state and covariance by one input sample of length dt.
 
     from_gyro=False: omega is the steering-based odometry estimate, which has no gyro
     bias, so the bias is neither applied nor coupled to the pose.
@@ -59,6 +60,8 @@ def predict(state, cov, v, omega_measured, dt, lever_arm, noise, from_gyro=True,
 
     use_vy = n == N_STATE_VY
     use_accel = use_vy and from_gyro and ay_measured is not None
+    # In 7-state mode vy is already at CoM; 5-state mode models Ackermann CoM swing.
+    lever = 0.0 if use_vy else com_offset
     if use_vy:
         vy, ay_bias = state[VY], state[AY_BIAS]
         tau = noise.lateral_decay if use_accel else noise.lateral_fallback_decay
@@ -73,7 +76,7 @@ def predict(state, cov, v, omega_measured, dt, lever_arm, noise, from_gyro=True,
     else:
         vy_mid = 0.0
 
-    sideways = vy_mid + omega * lever_arm
+    sideways = vy_mid + omega * lever
 
     new = state.copy()
     new[X] = x + (forward * c - sideways * s) * dt
@@ -86,8 +89,8 @@ def predict(state, cov, v, omega_measured, dt, lever_arm, noise, from_gyro=True,
     F[X, THETA] = (-forward * s - sideways * c) * dt
     F[Y, THETA] = (forward * c - sideways * s) * dt
     if from_gyro:
-        F[X, BIAS] = lever_arm * s * dt
-        F[Y, BIAS] = -lever_arm * c * dt
+        F[X, BIAS] = lever * s * dt
+        F[Y, BIAS] = -lever * c * dt
         F[THETA, BIAS] = -dt
     F[X, SCALE] = v * c * dt
     F[Y, SCALE] = v * s * dt
@@ -95,7 +98,7 @@ def predict(state, cov, v, omega_measured, dt, lever_arm, noise, from_gyro=True,
     # input noise: speed, yaw rate and lateral input (slip or accel_y), mapped into state
     G = np.zeros((n, 3))
     G[X, 0], G[Y, 0] = scale * c * dt, scale * s * dt
-    G[X, 1], G[Y, 1], G[THETA, 1] = -lever_arm * s * dt, lever_arm * c * dt, dt
+    G[X, 1], G[Y, 1], G[THETA, 1] = -lever * s * dt, lever * c * dt, dt
 
     if use_vy:
         c_vy = 0.5 * (1.0 + alpha)

@@ -22,7 +22,8 @@ from .scan_update import (ScanUpdateConfig, beam_selection, scan_update, search_
 
 @dataclass(frozen=True)
 class LocalizerConfig:
-    lever_arm: float = 0.27               # LiDAR ahead of the rear axle [m]
+    lidar_offset: float = 0.10            # LiDAR ahead of CoM [m]
+    com_offset: float = 0.17              # CoM ahead of the rear axle [m] (5-state kinematic)
     gyro_scale: float = math.pi / 180.0   # raw gyro units -> rad/s (VESC: deg/s); negative flips
     initial_gyro_bias: float = 0.0072     # [rad/s]; 0.41 deg/s measured standing still
     lidar_time_offset: float = 0.0        # scan stamp minus end-of-sweep time [s]
@@ -33,13 +34,12 @@ class LocalizerConfig:
     initial_std_theta: float = 0.2        # [rad]
     initial_std_bias: float = 0.005       # [rad/s]
     initial_std_scale: float = 0.05       # [-]
-    estimate_lateral_velocity: bool = False  # augment state with rear-axle vy and ay_bias
+    estimate_lateral_velocity: bool = False  # augment state with CoM vy and ay_bias
     use_imu_accel: bool = True            # integrate IMU linear_acceleration.y when available
     accel_scale: float = 1.0              # raw accel_y units -> m/s^2; negative flips
     initial_ay_bias: float = 0.0          # [m/s^2]
     initial_std_vy: float = 0.2           # [m/s]
     initial_std_ay_bias: float = 0.2      # [m/s^2]
-    publish_vy_in_laser_frame: bool = False  # False = rear axle slip, True = laser frame
     fallback_yaw_rate_std: float = 0.2    # steering-based yaw rate error [rad/s]
     lost_after: int = 15                  # rejected scans in a row before reporting lost
     recover_after: int = 3                # rejected scans in a row before searching around
@@ -107,9 +107,14 @@ class Localizer:
     def forward_speed(self):
         return self.state[SCALE] * self.speed
 
-    def lateral_speed(self, in_laser_frame=False):
-        vy = float(self.state[VY]) if self.config.estimate_lateral_velocity else 0.0
-        return vy + self.yaw_rate() * self.config.lever_arm if in_laser_frame else vy
+    def lateral_speed(self):
+        return (float(self.state[VY]) if self.config.estimate_lateral_velocity
+                else self.yaw_rate() * self.config.com_offset)
+
+    def _scan_points_in_com(self, angles, ranges):
+        """Convert laser-frame polar hits into the CoM reference frame."""
+        return np.column_stack((ranges * np.cos(angles) + self.config.lidar_offset,
+                                ranges * np.sin(angles)))
 
     # ------------------------------------------------------------------ inputs
     def initialize(self, t, x, y, theta, std_xy=None, std_theta=None):
@@ -145,7 +150,7 @@ class Localizer:
         if len(r) < 10:
             self.initialize(t, x, y, theta)
             return self.state.copy(), 0.0, False
-        points = np.column_stack((r * np.cos(angles), r * np.sin(angles)))
+        points = self._scan_points_in_com(angles, r)
         hint = np.array([x, y, theta, 0.0, 1.0])
         best, ratio = search_from_hint(hint, points, self.map, c.scan,
                                        c.init_search_radius, c.init_search_angle)
@@ -160,7 +165,7 @@ class Localizer:
         """Find the pose on the whole map from one scan (car standing) and start from it.
         -> (state, inlier ratio, best ratio of a different pose) or None if nothing fits."""
         _, angles, r = beam_selection(ranges, angle_min, angle_increment, self.config.scan)
-        points = np.column_stack((r * np.cos(angles), r * np.sin(angles)))
+        points = self._scan_points_in_com(angles, r)
         found = search_global(points, self.map, self.config.scan)
         if not found:
             return None
@@ -206,7 +211,7 @@ class Localizer:
         else:
             self.rejected_in_a_row += 1
         self.last_scan = (step.t, result)
-        self.last_points = points   # laser frame at the scan time, for visualization
+        self.last_points = points   # CoM frame at the scan time, for visualization
         return result
 
     # ------------------------------------------------------------------ internals
@@ -242,7 +247,7 @@ class Localizer:
         noise = self.config.motion
         if not from_gyro:
             noise = MotionNoise(**{**noise.__dict__, 'yaw_rate': self.config.fallback_yaw_rate_std})
-        return predict(state, cov, v, omega, dt, self.config.lever_arm, noise, from_gyro, ay)
+        return predict(state, cov, v, omega, dt, self.config.com_offset, noise, from_gyro, ay)
 
     def _repredict_after(self, k):
         for previous, step in zip(self.history[k:], self.history[k + 1:]):
@@ -257,7 +262,7 @@ class Localizer:
         return int(np.argmin(np.abs(times - t)))
 
     def _deskewed_points(self, angles, ranges, beam_times, k):
-        """Beam end points in the laser frame at history step k, motion removed."""
+        """Beam end points in the CoM frame at history step k, motion removed."""
         times = np.array([s.t for s in self.history])
         states = np.array([s.state[:3] for s in self.history])
         heading = np.unwrap(states[:, 2])
@@ -269,5 +274,7 @@ class Localizer:
         dx, dy = x - ref_x, y - ref_y
         offset = np.column_stack((c * dx + s * dy, -s * dx + c * dy))
         dth = th - ref_th
-        local = np.column_stack((ranges * np.cos(angles + dth), ranges * np.sin(angles + dth)))
+        lx = self.config.lidar_offset
+        local = np.column_stack((lx * np.cos(dth) + ranges * np.cos(angles + dth),
+                                 lx * np.sin(dth) + ranges * np.sin(angles + dth)))
         return local + offset

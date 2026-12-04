@@ -6,7 +6,8 @@ fusion_localizer:
     # map_yaml is set by the launch file from its `map` argument.
     output_topic: /fusion/pose/odom   # point the controller's odom_topic here to use it
     frame_id: map
-    child_frame_id: laser
+    child_frame_id: com
+    laser_frame: laser
     scan_topic: /scan
     odom_topic: /odom
     imu_topic: /sensors/imu/raw
@@ -20,7 +21,8 @@ fusion_localizer:
     # No particle filter: '' = start from a global search on the map (auto_init), or /initialpose.
     init_from_topic: ''
 
-    lever_arm: 0.27              # LiDAR ahead of the rear axle [m] (base_link -> laser TF)
+    lidar_offset: 0.10           # LiDAR ahead of CoM [m] (0.27 base_link->laser - 0.17 base_link->CoM)
+    com_offset: 0.17             # CoM ahead of the rear axle [m] (wb - front_length = 0.33 - 0.16)
     gyro_scale: 0.017453292519943295   # VESC gyro reports deg/s; sign checked on the car
     initial_gyro_bias: 0.0072    # [rad/s], measured 0.41 deg/s standing still (estimated online)
     lidar_time_offset: 0.0       # best in replay of the 2026-11-29 recording (tried -25..75 ms)

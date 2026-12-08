@@ -3,6 +3,7 @@
 ## Prerequisites
 - Ensure `fusion_localizer` is built/symlink-installed and `config/localizer.yaml` has `use_imu: true`.
 - Start with `estimate_lateral_velocity: false` while recording calibration data so normal navigation is unaffected.
+- Optional: import [foxglove/vy_calib_and_test.json](foxglove/vy_calib_and_test.json) in Foxglove (**Layouts -> Import from file...**) for preconfigured `map`-frame 3D view (`/initialpose` pose-estimate tool, `/fusion/scan_points`, `/fusion/path`), `/rosout` health logs, and tabs for **Steps 2–3 (IMU Calib)** and **Step 5 (Live $v_y$ Test)**.
 
 ---
 

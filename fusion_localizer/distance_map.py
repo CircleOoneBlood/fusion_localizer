@@ -65,17 +65,22 @@ def truncated_distance(occupied, resolution, max_distance):
     """Euclidean distance [m] to the nearest occupied cell, capped at max_distance."""
     radius = int(np.ceil(max_distance / resolution))
     rows, cols = occupied.shape
-    padded = np.zeros((rows + 2 * radius, cols + 2 * radius), bool)
-    padded[radius:radius + rows, radius:radius + cols] = occupied
-    distance = np.full(occupied.shape, max_distance)
+    inf = (max_distance / resolution + 1.0) ** 2
+    row_min = np.full((rows, cols), inf, dtype=np.float64)
+    padded_occ = np.pad(occupied, ((0, 0), (radius, radius)), constant_values=False)
+    for dj in range(-radius, radius + 1):
+        shifted = padded_occ[:, radius + dj:radius + dj + cols]
+        np.minimum(row_min, np.where(shifted, float(dj * dj), inf), out=row_min)
+    best = np.full((rows, cols), inf, dtype=np.float64)
+    padded_row = np.pad(row_min, ((radius, radius), (0, 0)), constant_values=inf)
     for di in range(-radius, radius + 1):
-        for dj in range(-radius, radius + 1):
-            d = np.hypot(di, dj) * resolution
-            if d >= max_distance:
-                continue
-            shifted = padded[radius + di:radius + di + rows, radius + dj:radius + dj + cols]
-            np.minimum(distance, np.where(shifted, d, max_distance), out=distance)
-    return distance
+        np.minimum(best, float(di * di) + padded_row[radius + di:radius + di + rows, :], out=best)
+    return np.minimum(np.sqrt(best) * resolution, max_distance)
+
+
+def _bilinear_sample(field_flat, idx00, cols, w00, w01, w10, w11):
+    return (w00 * field_flat[idx00] + w01 * field_flat[idx00 + 1]
+            + w10 * field_flat[idx00 + cols] + w11 * field_flat[idx00 + cols + 1])
 
 
 class DistanceMap:
@@ -89,6 +94,9 @@ class DistanceMap:
         self.free = None                                   # free space, for the global search
         grad_rows, grad_cols = np.gradient(distance, resolution)
         self.grad_x, self.grad_y = grad_cols, grad_rows   # rows grow with y (map flipped)
+        self._dist_flat = np.ascontiguousarray(distance).ravel()
+        self._gx_flat = np.ascontiguousarray(self.grad_x).ravel()
+        self._gy_flat = np.ascontiguousarray(self.grad_y).ravel()
 
     @classmethod
     def from_yaml(cls, yaml_path, max_distance=0.5):
@@ -97,22 +105,32 @@ class DistanceMap:
         dm.free = free_cells(yaml_path)
         return dm
 
-    def lookup(self, points):
-        """Distance (N,) and gradient (N, 2) at map points (N, 2); outside = max_distance."""
+    def _interpolation_terms(self, points):
         g = (points - self.origin) / self.resolution - 0.5
         rows, cols = self.distance.shape
-        c0 = np.floor(g[:, 0]).astype(int)
-        r0 = np.floor(g[:, 1]).astype(int)
+        c0 = np.floor(g[:, 0]).astype(np.intp)
+        r0 = np.floor(g[:, 1]).astype(np.intp)
         inside = (c0 >= 0) & (r0 >= 0) & (c0 < cols - 1) & (r0 < rows - 1)
-        c0c, r0c = np.clip(c0, 0, cols - 2), np.clip(r0, 0, rows - 2)
+        c0c = np.clip(c0, 0, cols - 2)
+        r0c = np.clip(r0, 0, rows - 2)
         fc, fr = g[:, 0] - c0c, g[:, 1] - r0c
-        weights = ((1 - fr) * (1 - fc), (1 - fr) * fc, fr * (1 - fc), fr * fc)
-        corners = ((r0c, c0c), (r0c, c0c + 1), (r0c + 1, c0c), (r0c + 1, c0c + 1))
+        fc1, fr1 = 1.0 - fc, 1.0 - fr
+        weights = (fr1 * fc1, fr1 * fc, fr * fc1, fr * fc)
+        return inside, r0c * cols + c0c, cols, weights
 
-        def bilinear(field):
-            return sum(w * field[r, c] for w, (r, c) in zip(weights, corners))
+    def lookup_distance(self, points):
+        """Wall distance (N,) at map points (N, 2); outside = max_distance."""
+        inside, idx00, cols, weights = self._interpolation_terms(points)
+        distance = _bilinear_sample(self._dist_flat, idx00, cols, *weights)
+        return np.where(inside, distance, self.max_distance)
 
-        distance = np.where(inside, bilinear(self.distance), self.max_distance)
-        gradient = np.stack((bilinear(self.grad_x), bilinear(self.grad_y)), axis=1)
+    def lookup(self, points):
+        """Distance (N,) and gradient (N, 2) at map points (N, 2); outside = max_distance."""
+        inside, idx00, cols, weights = self._interpolation_terms(points)
+        distance = np.where(inside, _bilinear_sample(self._dist_flat, idx00, cols, *weights),
+                            self.max_distance)
+        gx = _bilinear_sample(self._gx_flat, idx00, cols, *weights)
+        gy = _bilinear_sample(self._gy_flat, idx00, cols, *weights)
+        gradient = np.column_stack((gx, gy))
         gradient[~inside] = 0.0
         return distance, gradient

@@ -24,15 +24,15 @@ def cast(occ, pose, angles, max_range=10.0):
     """Ideal LiDAR ranges by stepping along each beam."""
     x, y, th = pose
     steps = np.arange(0.0, max_range, RES / 2)
-    ranges = np.zeros(len(angles))
-    for i, a in enumerate(angles):
-        px, py = x + steps * math.cos(th + a), y + steps * math.sin(th + a)
-        c, r = (px / RES).astype(int), (py / RES).astype(int)
-        inside = (c >= 0) & (r >= 0) & (c < occ.shape[1]) & (r < occ.shape[0])
-        hit = np.flatnonzero(~inside | occ[np.clip(r, 0, occ.shape[0] - 1),
-                                           np.clip(c, 0, occ.shape[1] - 1)])
-        ranges[i] = steps[hit[0]] if len(hit) else 0.0
-    return ranges
+    world_angles = th + angles
+    px = x + np.cos(world_angles)[:, None] * steps[None, :]
+    py = y + np.sin(world_angles)[:, None] * steps[None, :]
+    c, r = (px / RES).astype(int), (py / RES).astype(int)
+    rows, cols = occ.shape
+    inside = (c >= 0) & (r >= 0) & (c < cols) & (r < rows)
+    hit = ~inside | occ[np.clip(r, 0, rows - 1), np.clip(c, 0, cols - 1)]
+    has_hit = np.any(hit, axis=1)
+    return np.where(has_hit, steps[np.argmax(hit, axis=1)], 0.0)
 
 
 def test_converges_and_tracks():

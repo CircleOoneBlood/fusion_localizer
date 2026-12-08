@@ -100,7 +100,7 @@ def search_nearby(center, points, distance_map, config, radius=1.0, xy_step=0.1,
         # all positions at once: (positions, points, 2)
         world = (rotated[None, :, :] + center[None, None, :2]
                  + np.stack((dx.ravel(), dy.ravel()), axis=1)[:, None, :])
-        distance, _ = distance_map.lookup(world.reshape(-1, 2))
+        distance = distance_map.lookup_distance(world.reshape(-1, 2))
         count = np.sum(distance.reshape(len(dx.ravel()), -1) < config.inlier_distance, axis=1)
         score = count - away - (2.0 * (dth / angle_range) ** 2 if prefer_center and angle_range else 0.0)
         i = int(np.argmax(score))

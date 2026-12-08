@@ -83,6 +83,95 @@ def _bilinear_sample(field_flat, idx00, cols, w00, w01, w10, w11):
             + w10 * field_flat[idx00 + cols] + w11 * field_flat[idx00 + cols + 1])
 
 
+def _min_filter_3x3(grid, fill_value):
+    padded = np.pad(grid, 1, constant_values=fill_value)
+    rows, cols = grid.shape
+    out = padded[1:1 + rows, 1:1 + cols].copy()
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if dr or dc:
+                np.minimum(out, padded[1 + dr:1 + dr + rows, 1 + dc:1 + dc + cols], out=out)
+    return out
+
+
+def _all_filter_3x3(grid):
+    padded = np.pad(grid, 1, constant_values=False)
+    rows, cols = grid.shape
+    out = padded[1:1 + rows, 1:1 + cols].copy()
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if dr or dc:
+                out &= padded[1 + dr:1 + dr + rows, 1 + dc:1 + dc + cols]
+    return out
+
+
+def _downsample_2x2_min(grid, fill_value):
+    rows, cols = grid.shape
+    pr, pc = rows % 2, cols % 2
+    if pr or pc:
+        grid = np.pad(grid, ((0, pr), (0, pc)), constant_values=fill_value)
+    h, w = grid.shape
+    return grid.reshape(h // 2, 2, w // 2, 2).min(axis=(1, 3))
+
+
+def _downsample_2x2_all(grid):
+    rows, cols = grid.shape
+    pr, pc = rows % 2, cols % 2
+    if pr or pc:
+        grid = np.pad(grid, ((0, pr), (0, pc)), constant_values=False)
+    h, w = grid.shape
+    return grid.reshape(h // 2, 2, w // 2, 2).all(axis=(1, 3))
+
+
+class DistancePyramid:
+    """Multi-resolution min-distance and solid-wall pyramid for admissible coarse-to-fine search."""
+
+    def __init__(self, distance, resolution, origin, max_distance, levels=5):
+        self.origin = np.asarray(origin, dtype=np.float64)
+        self.max_distance = float(max_distance)
+        occ = distance < 0.5 * resolution
+        self.resolutions = []
+        self.min_dists = []
+        self.solids = []
+
+        cur_dist = np.ascontiguousarray(distance, dtype=np.float64)
+        cur_occ = np.ascontiguousarray(occ, dtype=bool)
+        cur_res = float(resolution)
+        for level in range(levels):
+            self.resolutions.append(cur_res)
+            if level == 0:
+                self.min_dists.append(cur_dist)
+                self.solids.append(cur_occ)
+            else:
+                # 3x3 dilation/erosion ensures bounds remain admissible under cell + angle sweep.
+                self.min_dists.append(np.ascontiguousarray(_min_filter_3x3(cur_dist, max_distance)))
+                self.solids.append(np.ascontiguousarray(_all_filter_3x3(cur_occ)))
+            if min(cur_dist.shape) < 4:
+                break
+            cur_dist = _downsample_2x2_min(cur_dist, max_distance)
+            cur_occ = _downsample_2x2_all(cur_occ)
+            cur_res *= 2.0
+
+    def _grid_indices(self, level, points):
+        grid = self.min_dists[level]
+        res = self.resolutions[level]
+        rows, cols = grid.shape
+        ci = np.floor((points[:, 0] - self.origin[0]) / res).astype(np.intp)
+        ri = np.floor((points[:, 1] - self.origin[1]) / res).astype(np.intp)
+        inside = (ci >= 0) & (ri >= 0) & (ci < cols) & (ri < rows)
+        return inside, np.where(inside, ri * cols + ci, 0)
+
+    def lookup_min_distance(self, level, points):
+        """Nearest-cell admissible lower-bound wall distance for points (N, 2) at level."""
+        inside, flat = self._grid_indices(level, points)
+        return np.where(inside, self.min_dists[level].ravel()[flat], self.max_distance)
+
+    def lookup_solid(self, level, points):
+        """True where points (N, 2) hit a cell guaranteed occupied across the coarse neighborhood."""
+        inside, flat = self._grid_indices(level, points)
+        return inside & self.solids[level].ravel()[flat]
+
+
 class DistanceMap:
     """Bilinear lookup of the truncated wall distance and its gradient at map points."""
 
@@ -97,6 +186,13 @@ class DistanceMap:
         self._dist_flat = np.ascontiguousarray(distance).ravel()
         self._gx_flat = np.ascontiguousarray(self.grad_x).ravel()
         self._gy_flat = np.ascontiguousarray(self.grad_y).ravel()
+        self._pyramid = None
+
+    @property
+    def pyramid(self):
+        if self._pyramid is None:
+            self._pyramid = DistancePyramid(self.distance, self.resolution, self.origin, self.max_distance)
+        return self._pyramid
 
     @classmethod
     def from_yaml(cls, yaml_path, max_distance=0.5):

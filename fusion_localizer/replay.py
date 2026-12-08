@@ -20,6 +20,11 @@ import numpy as np
 
 from .distance_map import DistanceMap
 from .localizer import Localizer, LocalizerConfig
+from .loop_closure import LoopClosureConfig
+from .map_export import export_nav2_map
+from .pose_graph import PoseGraphConfig
+from .slam_localizer import SlamLocalizer
+from .submap import SubmapConfig
 
 TOPICS = ('/sensors/imu/raw', '/odom', '/scan', '/pf/pose/odom')
 
@@ -38,9 +43,12 @@ def read_bag(path, imu_accel_axis='y'):
     from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
 
-    reader = rosbag2_py.SequentialReader()
-    storage = 'mcap' if any(f.suffix == '.mcap' for f in Path(path).iterdir()) else 'sqlite3'
-    reader.open(rosbag2_py.StorageOptions(uri=str(path), storage_id=storage),
+    bag_path = Path(path)
+    if bag_path.is_file():
+        storage = 'mcap' if bag_path.suffix == '.mcap' else 'sqlite3'
+    else:
+        storage = 'mcap' if any(f.suffix == '.mcap' for f in bag_path.iterdir()) else 'sqlite3'
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag_path), storage_id=storage),
                 rosbag2_py.ConverterOptions('', ''))
     types = {t.name: t.type for t in reader.get_all_topics_and_types()}
     reader.set_filter(rosbag2_py.StorageFilter(topics=[t for t in TOPICS if t in types]))
@@ -60,6 +68,8 @@ def read_bag(path, imu_accel_axis='y'):
         else:
             p = msg.pose.pose
             events.append((t, 'pf', (p.position.x, p.position.y, yaw_of(p.orientation))))
+    if scan_info is None:
+        raise RuntimeError(f'No /scan messages found in bag {bag_path}; available topics: {sorted(types)}')
     events.sort(key=lambda e: e[0])
     return events, scan_info
 
@@ -167,11 +177,73 @@ def report(events, scan_info, dmap, config, out, scans, timing):
     return rows
 
 
+def run_slam(
+    events,
+    scan_info,
+    config,
+    submap_config=SubmapConfig(),
+    graph_config=PoseGraphConfig(),
+    loop_config=LoopClosureConfig(),
+    export_prefix=None,
+):
+    """Feed SlamLocalizer synchronously; returns track, scan stats, scan timings, and slam instance."""
+    slam = SlamLocalizer(
+        config=config,
+        submap_config=submap_config,
+        graph_config=graph_config,
+        loop_config=loop_config,
+    )
+    angle_min, angle_increment, time_increment = scan_info
+    out, scans, timing = [], [], []
+    for t, kind, value in events:
+        if kind == 'gyro':
+            if isinstance(value, tuple):
+                slam.on_gyro(t, *value)
+            else:
+                slam.on_gyro(t, value)
+        elif kind == 'wheel':
+            slam.on_wheel(t, *value)
+        elif kind == 'scan':
+            start = time.perf_counter()
+            result = slam.on_scan(t, value, angle_min, angle_increment, time_increment)
+            if result is not None:
+                timing.append(time.perf_counter() - start)
+                scans.append((t, result.accepted, result.inlier_ratio, result.median_residual,
+                              result.iterations))
+        if slam.initialized and kind in ('gyro', 'wheel') and (not out or slam.time > out[-1][0]):
+            out.append((slam.time, *slam.state))
+
+    yaml_path = None
+    if export_prefix is not None and slam.worker is not None:
+        polished = slam.worker.pose_graph.batch_polish()
+        _, yaml_path = export_nav2_map(
+            slam.all_submaps_snapshot(), polished, export_prefix, submap_config, config.lidar_offset,
+        )
+    return np.array(out), np.array(scans), np.array(timing), slam, yaml_path
+
+
+def report_slam(config, out, scans, timing, slam, yaml_path=None):
+    accepted = scans[:, 1].mean() * 100 if len(scans) else 0.0
+    inlier_med = np.median(scans[:, 2]) * 100 if len(scans) else 0.0
+    vy_summary = (f', final vy {out[-1, 6]:+.2f} m/s ay bias {out[-1, 7]:+.3f} m/s^2'
+                  if config.estimate_lateral_velocity and len(out) else '')
+    lc_count = slam.worker.loop_closures if slam.worker is not None else 0
+    print(f'slam: {len(scans)} scans, {accepted:.0f}% accepted, inlier ratio median {inlier_med:.0f}%, '
+          f'submaps {len(slam._submaps)}, loop closures {lc_count}, '
+          f'on_scan {np.mean(timing) * 1e3:.2f} ms mean / {np.percentile(timing, 95) * 1e3:.2f} ms p95, '
+          f'final gyro bias {math.degrees(out[-1, 4]):+.3f} deg/s, speed scale {out[-1, 5]:.3f}{vy_summary}')
+    if yaml_path is not None:
+        print(f'exported Nav2 map: {yaml_path}')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('bag')
-    parser.add_argument('--map', required=True, help='nav2 map YAML the bag was recorded in')
+    parser.add_argument('--map', help='nav2 map YAML the bag was recorded in (required unless --slam)')
+    parser.add_argument('--slam', action='store_true', help='run EKF-submap + GTSAM SLAM instead of static-map localization')
+    parser.add_argument('--save-map', help='output prefix for exported .pgm/.yaml in --slam mode')
+    parser.add_argument('--no-loop-closure', action='store_true', help='disable loop closure in --slam mode')
     parser.add_argument('--offsets', type=float, nargs='*', default=[0.0],
                         help='LiDAR time offsets to try [s]')
     parser.add_argument('--no-imu', action='store_true', help='ignore the IMU in the bag')
@@ -186,20 +258,37 @@ def main(argv=None):
     parser.add_argument('--save', help='write the fusion track to this .npz')
     args = parser.parse_args(argv)
 
+    if not args.slam and not args.map:
+        parser.error('--map is required unless --slam is specified')
+
     events, scan_info = read_bag(args.bag, args.imu_accel_axis)
     if args.no_imu:
         events = [e for e in events if e[1] != 'gyro']
-    dmap = DistanceMap.from_yaml(args.map)
+    dmap = DistanceMap.from_yaml(args.map) if args.map else None
     for offset in args.offsets:
         config = LocalizerConfig(lidar_time_offset=offset,
                                  estimate_lateral_velocity=args.lateral_velocity,
                                  accel_scale=args.accel_scale,
                                  initial_ay_bias=args.initial_ay_bias)
-        out, scans, timing = run(events, scan_info, dmap, config)
         print(f'\n== {args.bag}  LiDAR time offset {offset * 1e3:.0f} ms')
-        report(events, scan_info, dmap, config, out, scans, timing)
+        if args.slam:
+            out, scans, timing, slam, yaml_path = run_slam(
+                events, scan_info, config,
+                loop_config=LoopClosureConfig(enabled=not args.no_loop_closure),
+                export_prefix=args.save_map,
+            )
+            report_slam(config, out, scans, timing, slam, yaml_path)
+        else:
+            out, scans, timing = run(events, scan_info, dmap, config)
+            report(events, scan_info, dmap, config, out, scans, timing)
         if args.save:
             np.savez(args.save, track=out, scans=scans)
+
+
+def slam_main(argv=None):
+    import sys
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    main(['--slam', *raw_argv])
 
 
 if __name__ == '__main__':

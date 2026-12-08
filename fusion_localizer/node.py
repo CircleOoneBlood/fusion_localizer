@@ -4,28 +4,45 @@ Publishes nav_msgs/Odometry with the vehicle CoM pose and body twist in the map,
 every prediction step (about 50 Hz), so the controller can use it directly by setting
 odom_topic to /fusion/pose/odom.
 """
-from dataclasses import fields, replace
+from dataclasses import fields, is_dataclass, replace
 import math
+from pathlib import Path
+import queue
+import threading
 import time
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
-from nav_msgs.msg import Odometry, Path
+from geometry_msgs.msg import Point, PoseStamped, PoseWithCovarianceStamped, TransformStamped
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import Imu, LaserScan, PointCloud2
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
-from std_msgs.msg import Header
+from std_msgs.msg import ColorRGBA, Header
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
+from visualization_msgs.msg import Marker, MarkerArray
 
 from .distance_map import DistanceMap
 from .ekf import MotionNoise, wrap_angle
 from .localizer import Localizer, LocalizerConfig
+from .loop_closure import LoopClosureConfig
+from .pose_graph import PoseGraphConfig
 from .scan_update import ScanUpdateConfig, to_map
 from .search import SearchConfig
+from .slam_localizer import (
+    GraphUpdateMsg,
+    LoopCheckMsg,
+    SaveMapMsg,
+    SaveMapResultMsg,
+    SlamBackendWorker,
+    SlamLocalizer,
+)
+from .submap import SubmapConfig
 
 PATH_LENGTH = 300   # poses in /fusion/path (6 s at 50 Hz)
 
@@ -41,15 +58,31 @@ def yaw_of(q):
 class LocalizerNode(Node):
     def __init__(self):
         super().__init__('fusion_localizer')
-        self.localizer = Localizer(
-            DistanceMap.from_yaml(self.declare_parameter('map_yaml', '').value,
-                                  self.declare_parameter('max_wall_distance', 0.5).value),
-            self._declare_config())
+        self.mode = self.declare_parameter('mode', 'localize').value
+        if self.mode not in ('localize', 'slam'):
+            raise ValueError(f"mode must be 'localize' or 'slam', got {self.mode!r}")
+
+        loc_config = self._declare_dataclass('', LocalizerConfig())
         self.frame_id = self.declare_parameter('frame_id', 'map').value
         self.child_frame_id = self.declare_parameter('child_frame_id', 'com').value
         self.laser_frame = self.declare_parameter('laser_frame', 'laser').value
         use_imu = self.declare_parameter('use_imu', True).value
         init_from = self.declare_parameter('init_from_topic', '/pf/pose/odom').value
+
+        self._inbox: queue.Queue | None = None
+        self._outbox: queue.Queue | None = None
+        self._save_result_queue: queue.Queue | None = None
+        self._stop_event: threading.Event | None = None
+        self._worker_thread: threading.Thread | None = None
+        self.slam_config: SubmapConfig | None = None
+
+        if self.mode == 'slam':
+            self._init_slam_mode(loc_config)
+        else:
+            self.localizer = Localizer(
+                DistanceMap.from_yaml(self.declare_parameter('map_yaml', '').value,
+                                      self.declare_parameter('max_wall_distance', 0.5).value),
+                loc_config)
 
         self.pose_pub = self.create_publisher(
             Odometry, self.declare_parameter('output_topic', '/fusion/pose/odom').value, 10)
@@ -83,32 +116,206 @@ class LocalizerNode(Node):
         self.auto_init_min_fit = self.declare_parameter('auto_init_min_fit', 0.6).value
         self.last_auto_try = -1e9
         self.latest_scan = None   # (time received, message): a pose set by hand is matched to it
-        self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.on_initial_pose, 1)
-        self.init_sub = (self.create_subscription(Odometry, init_from, self.on_init_pose, 1)
-                         if init_from else None)
+        self.init_sub = None
+        if self.mode == 'localize':
+            self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.on_initial_pose, 1)
+            if init_from:
+                self.init_sub = self.create_subscription(Odometry, init_from, self.on_init_pose, 1)
+            self.get_logger().info(
+                'Waiting for an initial pose on /initialpose'
+                + (f' or the first message on {init_from}' if init_from else ''))
+        else:
+            self.get_logger().info('SLAM mode active: initializing at origin on first scan.')
         self.create_timer(self.declare_parameter('log_period', 30.0).value, self.log_health)
         self.scans = self.accepted = 0
         self.was_lost = False
         self.recoveries_logged = 0
-        self.get_logger().info(
-            'Waiting for an initial pose on /initialpose'
-            + (f' or the first message on {init_from}' if init_from else ''))
 
-    def _declare_config(self):
-        """Every LocalizerConfig field as a parameter; motion.* and scan.* nested."""
-        def declared(prefix, config):
-            values = {}
-            for f in fields(config):
-                value = getattr(config, f.name)
-                if isinstance(value, (MotionNoise, ScanUpdateConfig, SearchConfig)):
-                    values[f.name] = declared(f'{f.name}.', value)
-                elif isinstance(value, tuple):
-                    raw = self.declare_parameter(prefix + f.name, list(value)).value
-                    values[f.name] = tuple(float(v) for v in raw)
+    def _init_slam_mode(self, loc_config: LocalizerConfig) -> None:
+        self.slam_config = self._declare_dataclass('slam.', SubmapConfig())
+        graph_config = self._declare_dataclass('graph.', PoseGraphConfig())
+        loop_config = self._declare_dataclass('loop.', LoopClosureConfig())
+        self.save_dir = Path(self.declare_parameter('slam.save_dir', 'maps').value)
+
+        self._inbox = queue.Queue()
+        self._outbox = queue.Queue()
+        self._save_result_queue = queue.Queue()
+        self._stop_event = threading.Event()
+        self._slam_worker = SlamBackendWorker(
+            self.slam_config, graph_config, loop_config, loc_config,
+        )
+        self.localizer = SlamLocalizer(
+            config=loc_config,
+            submap_config=self.slam_config,
+            graph_config=graph_config,
+            loop_config=loop_config,
+            backend_sink=self._enqueue_backend_msg,
+        )
+        map_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.map_pub = self.create_publisher(OccupancyGrid, '/map', map_qos)
+        self.pose_graph_pub = self.create_publisher(MarkerArray, '/slam/pose_graph', 1)
+        self.save_map_srv = self.create_service(Trigger, '/slam/save_map', self.on_save_map)
+        self.create_timer(0.05, self._drain_outbox)
+        self.create_timer(1.0, self.publish_pose_graph)
+        self._worker_thread = threading.Thread(target=self._slam_worker_loop, daemon=True)
+        self._worker_thread.start()
+
+    def _declare_dataclass(self, prefix, config):
+        """Declare every dataclass field as a ROS parameter, recursing into nested dataclasses."""
+        values = {}
+        for f in fields(config):
+            value = getattr(config, f.name)
+            if is_dataclass(value):
+                values[f.name] = self._declare_dataclass(f'{prefix}{f.name}.', value)
+            elif isinstance(value, tuple):
+                raw = self.declare_parameter(prefix + f.name, list(value)).value
+                values[f.name] = tuple(float(v) for v in raw)
+            else:
+                values[f.name] = type(value)(self.declare_parameter(prefix + f.name, value).value)
+        return replace(config, **values)
+
+    def _enqueue_backend_msg(self, msg) -> None:
+        if self._inbox is not None:
+            self._inbox.put(msg)
+
+    def _slam_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            item = self._inbox.get()
+            if item is None:
+                break
+            batch = [item]
+            while True:
+                try:
+                    nxt = self._inbox.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    self._stop_event.set()
+                    break
+                batch.append(nxt)
+
+            # Execute all control/graph messages in order, coalescing queued LoopCheckMsgs.
+            latest_loop = None
+            ordered = []
+            for msg in batch:
+                if isinstance(msg, LoopCheckMsg):
+                    latest_loop = msg
                 else:
-                    values[f.name] = type(value)(self.declare_parameter(prefix + f.name, value).value)
-            return replace(config, **values)
-        return declared('', LocalizerConfig())
+                    ordered.append(msg)
+            if latest_loop is not None:
+                ordered.append(latest_loop)
+
+            for msg in ordered:
+                reply = self._slam_worker.handle(msg)
+                if isinstance(reply, GraphUpdateMsg):
+                    self._outbox.put(reply)
+                elif isinstance(reply, SaveMapResultMsg):
+                    self._save_result_queue.put(reply)
+
+    def _drain_outbox(self) -> None:
+        if self._outbox is None or self.mode != 'slam':
+            return
+        while True:
+            try:
+                msg = self._outbox.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(msg, GraphUpdateMsg):
+                self.localizer.apply_graph_estimates(
+                    msg.estimates,
+                    occupancy_grid=msg.occupancy_grid,
+                    odom_edges=msg.odom_edges,
+                    loop_edges=msg.loop_edges,
+                )
+                if msg.occupancy_grid is not None:
+                    self._publish_map(msg.occupancy_grid)
+
+    def _publish_map(self, grid) -> None:
+        msg = OccupancyGrid()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.frame_id
+        msg.info.resolution = float(grid.resolution)
+        msg.info.height, msg.info.width = grid.data.shape
+        msg.info.origin.position.x = float(grid.origin[0])
+        msg.info.origin.position.y = float(grid.origin[1])
+        msg.info.origin.orientation.w = 1.0
+        msg.data = grid.data.ravel().tolist()
+        self.map_pub.publish(msg)
+
+    def publish_pose_graph(self) -> None:
+        if self.mode != 'slam' or self.pose_graph_pub.get_subscription_count() == 0:
+            return
+        estimates = self.localizer.graph_estimates()
+        if not estimates:
+            return
+        stamp = self.get_clock().now().to_msg()
+        markers = MarkerArray()
+
+        nodes = Marker()
+        nodes.header.stamp = stamp
+        nodes.header.frame_id = self.frame_id
+        nodes.ns = 'submap_anchors'
+        nodes.id = 0
+        nodes.type = Marker.SPHERE_LIST
+        nodes.action = Marker.ADD
+        nodes.scale.x = nodes.scale.y = nodes.scale.z = 0.25
+        nodes.color = ColorRGBA(r=1.0, g=0.8, b=0.1, a=1.0)
+        nodes.points = [Point(x=float(p[0]), y=float(p[1]), z=0.05) for p in estimates.values()]
+        markers.markers.append(nodes)
+
+        for marker_id, ns, edges, color in (
+            (1, 'odom_edges', self.localizer.odom_edges, ColorRGBA(r=0.2, g=0.5, b=1.0, a=0.9)),
+            (2, 'loop_edges', self.localizer.loop_edges, ColorRGBA(r=0.1, g=0.9, b=0.2, a=1.0)),
+        ):
+            line = Marker()
+            line.header.stamp = stamp
+            line.header.frame_id = self.frame_id
+            line.ns = ns
+            line.id = marker_id
+            line.type = Marker.LINE_LIST
+            line.action = Marker.ADD
+            line.scale.x = 0.06 if marker_id == 1 else 0.10
+            line.color = color
+            for u, v in edges:
+                if u in estimates and v in estimates:
+                    line.points.append(Point(x=float(estimates[u][0]), y=float(estimates[u][1]), z=0.05))
+                    line.points.append(Point(x=float(estimates[v][0]), y=float(estimates[v][1]), z=0.05))
+            markers.markers.append(line)
+
+        self.pose_graph_pub.publish(markers)
+
+    def on_save_map(self, request, response):
+        del request
+        if self.mode != 'slam' or self._inbox is None:
+            response.success = False
+            response.message = 'save_map is only available in slam mode.'
+            return response
+        while not self._save_result_queue.empty():
+            self._save_result_queue.get_nowait()
+        out_prefix = str(self.save_dir / self.slam_config.save_name)
+        self._inbox.put(SaveMapMsg(out_prefix, self.localizer.snapshot_active_submap()))
+        try:
+            res = self._save_result_queue.get(timeout=15.0)
+        except queue.Empty:
+            response.success = False
+            response.message = 'Timed out waiting for SLAM backend to export map.'
+            return response
+        response.success = res.success
+        response.message = f'Saved map to {res.yaml_path}' if res.success else res.error
+        return response
+
+    def destroy_node(self):
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._inbox is not None:
+            self._inbox.put(None)
+        if self._worker_thread is not None:
+            self._worker_thread.join(timeout=2.0)
+        super().destroy_node()
 
     # ------------------------------------------------------------------ callbacks
     def on_initial_pose(self, msg):
@@ -216,8 +423,10 @@ class LocalizerNode(Node):
             self.publish_pose()   # predicting from odometry: no fresh IMU
 
     def on_scan(self, msg):
+        self._drain_outbox()
         self.latest_scan = (self._now(), msg)
-        if not self.localizer.initialized and self.auto_init and self._now() - self.last_auto_try > 2.0:
+        if (self.mode == 'localize' and not self.localizer.initialized
+                and self.auto_init and self._now() - self.last_auto_try > 2.0):
             self.try_global_init(msg)
         result = self.localizer.on_scan(stamp_seconds(msg), msg.ranges, msg.angle_min,
                                         msg.angle_increment, msg.time_increment)

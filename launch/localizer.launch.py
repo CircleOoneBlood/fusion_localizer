@@ -40,14 +40,16 @@ def map_yaml_path(name):
 
 
 def nodes(context):
-    map_yaml = map_yaml_path(arg(context, 'map'))
+    mode = arg(context, 'mode').lower()
+    map_yaml = map_yaml_path(arg(context, 'map')) if mode != 'slam' else ''
     actions = [Node(
         package='fusion_localizer', executable='localizer', output='screen',
         parameters=[LaunchConfiguration('config_file'),
-                    {'map_yaml': map_yaml,
+                    {'mode': mode,
+                     'map_yaml': map_yaml,
                      'use_imu': arg(context, 'use_imu').lower() == 'true',
                      'init_from_topic': arg(context, 'init_from_topic')}])]
-    if arg(context, 'map_server').lower() == 'true':
+    if mode != 'slam' and arg(context, 'map_server').lower() == 'true':
         actions += [
             Node(package='nav2_map_server', executable='map_server', name='map_server',
                  parameters=[{'yaml_filename': map_yaml}]),
@@ -60,6 +62,8 @@ def nodes(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument('mode', default_value='localize',
+                              description="'localize' (static map) or 'slam' (EKF-submap + GTSAM)"),
         DeclareLaunchArgument('map', default_value=DEFAULT_MAP,
                               description="Map name in this package's maps/ folder "
                                           "(or particle_filter's, if it is only there)"),

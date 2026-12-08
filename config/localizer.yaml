@@ -34,3 +34,35 @@ fusion_localizer:
     scan.robust_scale: 0.10
 
     motion.accel_y: 0.5
+
+    mode: localize                    # 'localize' (static map) or 'slam' (EKF-submap + GTSAM)
+    slam.save_name: slam_map
+    slam.resolution: 0.05
+    slam.submap_size_m: 36.0
+    slam.rollover_scans: 40
+    slam.rollover_distance: 6.0
+    slam.overlap_scans: 5
+    slam.map_beam_step: 2
+    slam.stamp_min_dist: 0.15
+    slam.stamp_min_angle: 0.14
+    slam.distance_rebuild_interval: 0.25
+    slam.map_publish_period: 1.0
+
+    graph.relinearize_threshold: 0.05
+    graph.relinearize_skip: 1
+    graph.odom_xy_sigma_per_m: 0.03
+    graph.odom_theta_sigma_per_rad: 0.02
+    graph.min_odom_sigma_xy: 0.03
+    graph.min_odom_sigma_theta: 0.015
+    graph.loop_sigma_xy: 0.08
+    graph.loop_sigma_theta: 0.04
+    graph.loop_cauchy_scale: 3.0
+
+    loop.enabled: true
+    loop.min_submap_gap: 2
+    loop.max_search_distance: 10.0
+    loop.min_inlier_ratio: 0.65
+    loop.max_through_wall_ratio: 0.12
+    loop.max_ambiguity_ratio: 0.90
+    loop.confirm_count: 2
+    loop.cooldown_seconds: 1.0

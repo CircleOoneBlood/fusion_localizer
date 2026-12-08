@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import time
 
+from .loop_closure import LoopClosureConfig
 from .search import SearchConfig
 from .sim import (
     DEFAULT_TRAJECTORIES,
@@ -18,10 +19,12 @@ from .sim import (
     generate_trajectory,
     load_car_config,
     load_world,
+    multilap_waypoints,
     plot_simulation,
     run_crash_simulation,
     run_kidnap_simulation,
     run_simulation,
+    run_slam_simulation,
     simulate_sensors,
 )
 
@@ -123,10 +126,46 @@ def run_corridor_suite(base_cfg, sim_cfg, houston1_world, plot_dir=None):
                             title=f'houston1 mid_corridor (direct, +2m long, {vname})')
 
 
+def run_slam_suite(base_cfg, sim_cfg, worlds, out_dir=None, laps=2):
+    """Run closed-loop multi-lap SLAM benchmark comparing open-loop vs loop closure."""
+    import tempfile
+
+    print('=== Multi-Lap SLAM Suite ===')
+    tmp_ctx = tempfile.TemporaryDirectory() if out_dir is None else None
+    export_dir = Path(tmp_ctx.name) if tmp_ctx is not None else Path(out_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for m in ('houston1', 'agh_hallway', 'houston_open'):
+            world = worlds[m]
+            wps = multilap_waypoints(m, laps=laps)
+            truth = generate_trajectory(wps, sim_cfg, base_cfg.com_offset, world)
+            sens = simulate_sensors(world, truth, base_cfg, sim_cfg)
+            print(f'-- {m} ({laps} laps, T={truth.t[-1]:.1f}s) --')
+            for loop_on in (False, True):
+                res = run_slam_simulation(
+                    world, base_cfg, sim_cfg,
+                    loop_config=LoopClosureConfig(enabled=loop_on),
+                    truth=truth, sensors=sens,
+                    export_prefix=export_dir / f'{m}_loop_{int(loop_on)}',
+                )
+                tag = 'loop_on' if loop_on else 'open_loop'
+                print(
+                    f'  {tag:10s}: submaps={res.num_submaps:2d} lc={res.num_loop_closures:2d} '
+                    f'mean_ate={res.mean_ate_xy:.3f}m max_ate={res.max_ate_xy:.3f}m '
+                    f'final_ate={res.final_ate_xy:.3f}m '
+                    f'wall_med={res.exported_wall_median_cm:.2f}cm '
+                    f'wall_in10={res.exported_wall_inlier_10cm * 100:.1f}% '
+                    f'scan_ms={res.mean_scan_ms:.2f}/{res.p95_scan_ms:.2f}'
+                )
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--suite', choices=('ablation', 'corridor', 'all'), default='all')
+    parser.add_argument('--suite', choices=('ablation', 'corridor', 'slam', 'all'), default='all')
     parser.add_argument('--config', default='config/localizer.yaml')
     parser.add_argument('--plot-dir', help='optional directory for diagnostic plots')
     args = parser.parse_args(argv)
@@ -141,6 +180,8 @@ def main(argv=None):
         run_ablation_suite(base_cfg, sim_cfg, worlds, truths, sensors)
     if args.suite in ('corridor', 'all'):
         run_corridor_suite(base_cfg, sim_cfg, worlds['houston1'], plot_dir=args.plot_dir)
+    if args.suite in ('slam', 'all'):
+        run_slam_suite(base_cfg, sim_cfg, worlds, out_dir=args.plot_dir)
 
 
 if __name__ == '__main__':

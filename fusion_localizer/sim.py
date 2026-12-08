@@ -19,7 +19,13 @@ import yaml
 from .distance_map import DistanceMap, free_cells, occupied_cells
 from .ekf import THETA, X, Y, wrap_angle
 from .localizer import Localizer, LocalizerConfig
+from .loop_closure import LoopClosureConfig
+from .map_export import export_nav2_map
+from .pose_graph import PoseGraphConfig
 from .search import SearchConfig
+from .se2 import pose_between, pose_compose
+from .slam_localizer import SlamLocalizer
+from .submap import SubmapConfig
 
 
 DEFAULT_TRAJECTORIES = {
@@ -164,6 +170,28 @@ class SimulationResult:
     accepted_rate: float
 
 
+@dataclass
+class SlamSimulationResult:
+    map_name: str
+    loop_enabled: bool
+    start_pose: np.ndarray
+    truth: TruthTrajectory
+    est_times: np.ndarray
+    est_states: np.ndarray
+    est_stds: np.ndarray
+    scan_log: np.ndarray
+    num_submaps: int
+    num_loop_closures: int
+    mean_ate_xy: float
+    max_ate_xy: float
+    final_ate_xy: float
+    final_ate_theta: float
+    mean_scan_ms: float
+    p95_scan_ms: float
+    exported_wall_median_cm: float | None = None
+    exported_wall_inlier_10cm: float | None = None
+
+
 def load_world(map_yaml, max_distance=0.5):
     """Load map occupancy, free mask, and precomputed DistanceMap."""
     path = Path(map_yaml)
@@ -173,22 +201,34 @@ def load_world(map_yaml, max_distance=0.5):
     return SimWorld(path.stem, occupied, free, resolution, origin, dmap)
 
 
+def _load_dataclass_params(base, params, prefix=''):
+    updates = {}
+    for f in fields(base):
+        val = getattr(base, f.name)
+        key = prefix + f.name
+        if hasattr(val, '__dataclass_fields__'):
+            updates[f.name] = _load_dataclass_params(val, params, f'{key}.')
+        elif key in params:
+            updates[f.name] = type(val)(params[key])
+    return replace(base, **updates)
+
+
 def load_car_config(config_yaml='config/localizer.yaml'):
     """Build LocalizerConfig from a ROS parameter YAML file."""
     data = yaml.safe_load(Path(config_yaml).read_text())
     params = data.get('fusion_localizer', {}).get('ros__parameters', {})
+    return _load_dataclass_params(LocalizerConfig(), params)
 
-    base = LocalizerConfig()
-    motion_updates = {f.name: type(getattr(base.motion, f.name))(params[f'motion.{f.name}'])
-                      for f in fields(base.motion) if f'motion.{f.name}' in params}
-    scan_updates = {f.name: type(getattr(base.scan, f.name))(params[f'scan.{f.name}'])
-                    for f in fields(base.scan) if f'scan.{f.name}' in params}
-    top_updates = {f.name: type(getattr(base, f.name))(params[f.name])
-                   for f in fields(base)
-                   if f.name not in ('motion', 'scan') and f.name in params}
-    return replace(base, **top_updates,
-                   motion=replace(base.motion, **motion_updates),
-                   scan=replace(base.scan, **scan_updates))
+
+def load_slam_configs(config_yaml='config/localizer.yaml'):
+    """Load (SubmapConfig, PoseGraphConfig, LoopClosureConfig) from a ROS parameter YAML file."""
+    data = yaml.safe_load(Path(config_yaml).read_text())
+    params = data.get('fusion_localizer', {}).get('ros__parameters', {})
+    return (
+        _load_dataclass_params(SubmapConfig(), params, 'slam.'),
+        _load_dataclass_params(PoseGraphConfig(), params, 'graph.'),
+        _load_dataclass_params(LoopClosureConfig(), params, 'loop.'),
+    )
 
 
 def _resample_and_smooth_path(waypoints, ds=0.02, smooth_radius_m=0.6):
@@ -527,6 +567,134 @@ def run_crash_simulation(world, waypoints, loc_config=None, sim_config=None,
     init_record = _initialize_localizer(loc, truth, corrupted, 'near', (0.3, -0.2, 0.0))
     est_times, est_states, est_stds, scan_log = _step_localizer(loc, corrupted)
     return _build_result(world, truth, init_record, loc, est_times, est_states, est_stds, scan_log)
+
+
+def multilap_waypoints(map_name: str, laps: int = 2) -> list[tuple[float, float]]:
+    """Build a smooth out-and-back multi-lap waypoint sequence on `map_name`."""
+    if map_name not in DEFAULT_TRAJECTORIES:
+        raise ValueError(f'No default trajectory for map {map_name}')
+    base = list(DEFAULT_TRAJECTORIES[map_name])
+    wps = list(base)
+    for lap in range(1, laps):
+        seq = list(reversed(base[:-1])) if lap % 2 == 1 else list(base[1:])
+        wps.extend(seq)
+    return wps
+
+
+def evaluate_exported_map(world: SimWorld, yaml_path: str | Path, start_pose: np.ndarray) -> tuple[float, float]:
+    """Compare exported Nav2 .pgm/.yaml occupied cells against `world.distance_map`."""
+    occ, res, origin = occupied_cells(yaml_path)
+    r_i, c_i = np.nonzero(occ)
+    if len(r_i) == 0:
+        return float('nan'), 0.0
+    pts_slam = np.column_stack(((c_i + 0.5) * res + origin[0], (r_i + 0.5) * res + origin[1]))
+    c, s = math.cos(float(start_pose[2])), math.sin(float(start_pose[2]))
+    pts_world = np.column_stack((
+        c * pts_slam[:, 0] - s * pts_slam[:, 1] + start_pose[0],
+        s * pts_slam[:, 0] + c * pts_slam[:, 1] + start_pose[1],
+    ))
+    dists = world.distance_map.lookup_distance(pts_world)
+    return float(np.median(dists) * 100.0), float(np.mean(dists < 0.10))
+
+
+def run_slam_simulation(
+    world: SimWorld,
+    loc_config: LocalizerConfig | None = None,
+    sim_config: SimConfig | None = None,
+    submap_config: SubmapConfig | None = None,
+    graph_config: PoseGraphConfig | None = None,
+    loop_config: LoopClosureConfig | None = None,
+    waypoints=None,
+    laps: int = 2,
+    truth: TruthTrajectory | None = None,
+    sensors: SensorStream | None = None,
+    export_prefix: str | Path | None = None,
+) -> SlamSimulationResult:
+    """Run closed-loop SlamLocalizer on a synthetic multi-lap trajectory and evaluate ATE & map."""
+    import time
+
+    loc_config = loc_config or load_car_config()
+    sim_config = sim_config or SimConfig()
+    submap_config = submap_config or SubmapConfig()
+    graph_config = graph_config or PoseGraphConfig()
+    loop_config = loop_config or LoopClosureConfig()
+
+    if truth is None:
+        wps = waypoints if waypoints is not None else multilap_waypoints(world.name, laps=laps)
+        truth = generate_trajectory(wps, sim_config, com_offset=loc_config.com_offset, world=world)
+    if sensors is None:
+        sensors = simulate_sensors(world, truth, loc_config, sim_config)
+
+    slam = SlamLocalizer(
+        config=loc_config,
+        submap_config=submap_config,
+        graph_config=graph_config,
+        loop_config=loop_config,
+    )
+
+    scan_idx = 0
+    est_times, est_states, est_stds, scan_log, scan_times_ms = [], [], [], [], []
+    for (_, v_w, om_w), (ti, raw_g, raw_ay) in zip(sensors.wheel, sensors.gyro):
+        slam.on_wheel(ti, v_w, om_w)
+        slam.on_gyro(ti, raw_g, raw_ay)
+        while scan_idx < len(sensors.scans) and sensors.scans[scan_idx].t <= ti + 1e-9:
+            sc = sensors.scans[scan_idx]
+            t0 = time.perf_counter()
+            res = slam.on_scan(sc.t, sc.ranges, sc.angle_min, sc.angle_increment, sc.time_increment)
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            if res is not None:
+                scan_times_ms.append(dt_ms)
+                scan_log.append((sc.t, float(res.accepted), res.inlier_ratio,
+                                 res.median_residual, float(slam.rejected_in_a_row), float(slam.recoveries)))
+            scan_idx += 1
+        if slam.initialized:
+            est_times.append(slam.time)
+            est_states.append(slam.state.copy())
+            est_stds.append(np.sqrt(np.diag(slam.cov)))
+
+    est_times_arr = np.asarray(est_times)
+    est_states_arr = np.asarray(est_states)
+    est_stds_arr = np.asarray(est_stds)
+    scan_log_arr = np.asarray(scan_log) if scan_log else np.zeros((0, 6))
+
+    start_pose = truth.pose_at(float(truth.t[0]))
+    true_world = truth.pose_at(est_times_arr)
+    true_slam = np.array([pose_between(start_pose, p) for p in true_world])
+    xy_err = np.hypot(est_states_arr[:, X] - true_slam[:, 0], est_states_arr[:, Y] - true_slam[:, 1])
+    th_err = np.abs(wrap_angle(est_states_arr[:, THETA] - true_slam[:, 2]))
+
+    wall_med_cm = None
+    wall_inlier = None
+    if export_prefix is not None and slam.worker is not None:
+        polished = slam.worker.pose_graph.batch_polish()
+        submaps = slam.all_submaps_snapshot()
+        _, yaml_path = export_nav2_map(
+            submaps, polished, export_prefix, submap_config, loc_config.lidar_offset,
+        )
+        # Verify exported YAML loads cleanly via DistanceMap.from_yaml()
+        _ = DistanceMap.from_yaml(yaml_path, max_distance=submap_config.max_wall_distance)
+        wall_med_cm, wall_inlier = evaluate_exported_map(world, yaml_path, start_pose)
+
+    return SlamSimulationResult(
+        map_name=world.name,
+        loop_enabled=loop_config.enabled,
+        start_pose=start_pose,
+        truth=truth,
+        est_times=est_times_arr,
+        est_states=est_states_arr,
+        est_stds=est_stds_arr,
+        scan_log=scan_log_arr,
+        num_submaps=len(slam._submaps),
+        num_loop_closures=slam.worker.loop_closures if slam.worker is not None else 0,
+        mean_ate_xy=float(np.mean(xy_err)),
+        max_ate_xy=float(np.max(xy_err)),
+        final_ate_xy=float(xy_err[-1]),
+        final_ate_theta=float(th_err[-1]),
+        mean_scan_ms=float(np.mean(scan_times_ms)) if scan_times_ms else 0.0,
+        p95_scan_ms=float(np.percentile(scan_times_ms, 95)) if scan_times_ms else 0.0,
+        exported_wall_median_cm=wall_med_cm,
+        exported_wall_inlier_10cm=wall_inlier,
+    )
 
 
 def plot_simulation(world, result, out_path, title=None):

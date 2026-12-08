@@ -48,6 +48,7 @@ def read_bag(path, imu_accel_axis='y'):
         storage = 'mcap' if bag_path.suffix == '.mcap' else 'sqlite3'
     else:
         storage = 'mcap' if any(f.suffix == '.mcap' for f in bag_path.iterdir()) else 'sqlite3'
+    reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=str(bag_path), storage_id=storage),
                 rosbag2_py.ConverterOptions('', ''))
     types = {t.name: t.type for t in reader.get_all_topics_and_types()}

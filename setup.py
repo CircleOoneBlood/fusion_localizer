@@ -26,6 +26,9 @@ setup(
         'console_scripts': [
             'localizer = fusion_localizer.node:main',
             'fusion_replay = fusion_localizer.replay:main',
+            'slam_replay = fusion_localizer.replay:slam_main',
+            'bag_test.py = fusion_localizer.bag_test:main',
+            'bag_test = fusion_localizer.bag_test:main',
         ],
     },
 )

@@ -25,6 +25,7 @@ from .distance_map import DistanceMap
 from .ekf import MotionNoise, wrap_angle
 from .localizer import Localizer, LocalizerConfig
 from .scan_update import ScanUpdateConfig, to_map
+from .search import SearchConfig
 
 PATH_LENGTH = 300   # poses in /fusion/path (6 s at 50 Hz)
 
@@ -99,8 +100,11 @@ class LocalizerNode(Node):
             values = {}
             for f in fields(config):
                 value = getattr(config, f.name)
-                if isinstance(value, (MotionNoise, ScanUpdateConfig)):
+                if isinstance(value, (MotionNoise, ScanUpdateConfig, SearchConfig)):
                     values[f.name] = declared(f'{f.name}.', value)
+                elif isinstance(value, tuple):
+                    raw = self.declare_parameter(prefix + f.name, list(value)).value
+                    values[f.name] = tuple(float(v) for v in raw)
                 else:
                     values[f.name] = type(value)(self.declare_parameter(prefix + f.name, value).value)
             return replace(config, **values)
@@ -123,7 +127,10 @@ class LocalizerNode(Node):
         # The car's clock, not the stamp: Foxglove stamps with the laptop's clock.
         now = self._now()
         if self.latest_scan is None or now - self.latest_scan[0] > 1.0:
-            self._initialize(now, x, y, yaw, source + ', no scan to match it to')
+            self.localizer.queue_initial_pose(x, y, yaw)
+            self.get_logger().info(
+                f'Queued {source} (x {x:.2f} y {y:.2f} yaw {math.degrees(yaw):.1f} deg) '
+                'until the next scan arrives.')
             return
         scan = self.latest_scan[1]
         state, fit, found = self.localizer.initialize_near(

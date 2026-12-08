@@ -1,0 +1,380 @@
+{
+  "configById": {
+    "3D!mapview": {
+      "cameraState": {
+        "perspective": false,
+        "distance": 16,
+        "phi": 0.001,
+        "thetaOffset": 90,
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.5,
+        "far": 5000
+      },
+      "followMode": "follow-none",
+      "followTf": "map",
+      "scene": {
+        "enableStats": false,
+        "transforms": {
+          "editable": false,
+          "showLabel": true,
+          "axisScale": 0.4
+        }
+      },
+      "transforms": {
+        "frame:map": {
+          "visible": true
+        },
+        "frame:odom": {
+          "visible": true
+        },
+        "frame:base_link": {
+          "visible": true
+        },
+        "frame:laser": {
+          "visible": true
+        }
+      },
+      "topics": {
+        "/map": {
+          "visible": true
+        },
+        "/fusion/scan_points": {
+          "visible": true,
+          "colorMode": "flat",
+          "flatColor": "#ff5252",
+          "pointSize": 4
+        },
+        "/fusion/pose": {
+          "visible": true,
+          "type": "arrow",
+          "color": "#00e676"
+        },
+        "/fusion/path": {
+          "visible": true,
+          "type": "line",
+          "color": "#29b6f6",
+          "lineWidth": 0.05
+        },
+        "/scan": {
+          "visible": false,
+          "colorMode": "flat",
+          "flatColor": "#ffd54f",
+          "pointSize": 3
+        },
+        "/pf/pose/odom": {
+          "visible": false
+        }
+      },
+      "layers": {
+        "grid": {
+          "visible": true
+        }
+      },
+      "publish": {
+        "type": "poseEstimate",
+        "poseTopic": "/move_base_simple/goal",
+        "pointTopic": "/clicked_point",
+        "poseEstimateTopic": "/initialpose",
+        "poseEstimateXDeviation": 0.5,
+        "poseEstimateYDeviation": 0.5,
+        "poseEstimateThetaDeviation": 0.26179939
+      },
+      "imageMode": {}
+    },
+    "RosOut!logs": {
+      "searchTerms": [],
+      "minLogLevel": 2,
+      "topic": "/rosout"
+    },
+    "Plot!imu_raw": {
+      "title": "Step 2: IMU Units (az ~9.81 vs ~1.0) & Axis Comparison (ax vs ay)",
+      "paths": [
+        {
+          "id": "imu-ax-raw-units",
+          "value": "/sensors/imu/raw.linear_acceleration.x",
+          "label": "ax raw",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#26c6da"
+        },
+        {
+          "id": "imu-ay-raw-units",
+          "value": "/sensors/imu/raw.linear_acceleration.y",
+          "label": "ay raw",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#4fc3f7"
+        },
+        {
+          "id": "imu-az-raw-units",
+          "value": "/sensors/imu/raw.linear_acceleration.z",
+          "label": "az raw (~9.81 m/s^2 or ~1.0 g)",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#ffb74d"
+        },
+        {
+          "id": "imu-wz-raw-units",
+          "value": "/sensors/imu/raw.angular_velocity.z",
+          "label": "wz raw (left turn = +)",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#ba68c8"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 20
+    },
+    "Plot!calib_motion": {
+      "title": "Steps 2-3: ax/ay Zoomed (Find Lateral Axis, Sign, Bias) + Wheel Odom",
+      "paths": [
+        {
+          "id": "imu-ax-raw-zoom",
+          "value": "/sensors/imu/raw.linear_acceleration.x",
+          "label": "ax raw (without az scale)",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#26c6da"
+        },
+        {
+          "id": "imu-ay-raw-zoom",
+          "value": "/sensors/imu/raw.linear_acceleration.y",
+          "label": "ay raw (without az scale)",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#4fc3f7"
+        },
+        {
+          "id": "odom-vx-calib",
+          "value": "/odom.twist.twist.linear.x",
+          "label": "wheel vx [m/s]",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#81c784"
+        },
+        {
+          "id": "odom-wz-calib",
+          "value": "/odom.twist.twist.angular.z",
+          "label": "wheel wz [rad/s]",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#ff8a65"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 20
+    },
+    "RawMessages!imu_inspect": {
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "topicPath": "/sensors/imu/raw"
+    },
+    "Plot!vy_live": {
+      "title": "Step 5: Estimated Lateral Velocity vy (/fusion/pose/odom.twist.twist.linear.y)",
+      "paths": [
+        {
+          "id": "fusion-vy-live",
+          "value": "/fusion/pose/odom.twist.twist.linear.y",
+          "label": "fusion vy [m/s]",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#ff5252"
+        },
+        {
+          "id": "pf-vy-compare",
+          "value": "/pf/pose/odom.twist.twist.linear.y",
+          "label": "pf vy [m/s] (toggle if PF running)",
+          "enabled": false,
+          "timestampMethod": "receiveTime",
+          "color": "#90a4ae"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 15
+    },
+    "Plot!vx_omega_live": {
+      "title": "Step 5: Forward Speed vx & Yaw Rate omega (Circle vs Pivot vs Still)",
+      "paths": [
+        {
+          "id": "fusion-vx-live",
+          "value": "/fusion/pose/odom.twist.twist.linear.x",
+          "label": "fusion vx [m/s]",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#66bb6a"
+        },
+        {
+          "id": "wheel-vx-live",
+          "value": "/odom.twist.twist.linear.x",
+          "label": "wheel vx [m/s]",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#a5d6a7"
+        },
+        {
+          "id": "fusion-wz-live",
+          "value": "/fusion/pose/odom.twist.twist.angular.z",
+          "label": "fusion omega [rad/s]",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#42a5f5"
+        },
+        {
+          "id": "wheel-wz-live",
+          "value": "/odom.twist.twist.angular.z",
+          "label": "wheel omega [rad/s]",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#90caf9"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 15
+    },
+    "Plot!ay_vs_vy": {
+      "title": "IMU Raw ax/ay vs Estimated vy (Shove & Turn Check)",
+      "paths": [
+        {
+          "id": "imu-ax-shove",
+          "value": "/sensors/imu/raw.linear_acceleration.x",
+          "label": "imu ax raw (lateral on this car)",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#26c6da"
+        },
+        {
+          "id": "imu-ay-shove",
+          "value": "/sensors/imu/raw.linear_acceleration.y",
+          "label": "imu ay raw",
+          "enabled": false,
+          "timestampMethod": "receiveTime",
+          "color": "#29b6f6"
+        },
+        {
+          "id": "fusion-vy-shove",
+          "value": "/fusion/pose/odom.twist.twist.linear.y",
+          "label": "fusion vy [m/s]",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "color": "#ff5252"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 15
+    },
+    "RawMessages!odom_inspect": {
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "topicPath": "/fusion/pose/odom.twist.twist"
+    },
+    "Tab!calib_and_test": {
+      "activeTabIdx": 0,
+      "tabs": [
+        {
+          "title": "Steps 2-3: IMU Calib (Units, Sign, Bias)",
+          "layout": {
+            "direction": "column",
+            "first": {
+              "direction": "column",
+              "first": "Plot!imu_raw",
+              "second": "Plot!calib_motion",
+              "splitPercentage": 50
+            },
+            "second": "RawMessages!imu_inspect",
+            "splitPercentage": 72
+          }
+        },
+        {
+          "title": "Step 5: Live vy Test",
+          "layout": {
+            "direction": "column",
+            "first": {
+              "direction": "column",
+              "first": "Plot!vy_live",
+              "second": "Plot!vx_omega_live",
+              "splitPercentage": 50
+            },
+            "second": {
+              "direction": "row",
+              "first": "Plot!ay_vs_vy",
+              "second": "RawMessages!odom_inspect",
+              "splitPercentage": 55
+            },
+            "splitPercentage": 68
+          }
+        }
+      ]
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "direction": "row",
+    "first": {
+      "direction": "column",
+      "first": "3D!mapview",
+      "second": "RosOut!logs",
+      "splitPercentage": 68
+    },
+    "second": "Tab!calib_and_test",
+    "splitPercentage": 40
+  }
+}
